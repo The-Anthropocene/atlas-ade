@@ -35,6 +35,14 @@ HOOKS = [("PreToolUse", "Edit|Write|MultiEdit|NotebookEdit|apply_patch", "hook b
          ("SessionStart", "startup|resume|compact", "hook start")]
 
 
+def own_name(root, rel):
+    """rel as git names it. A folder on its way may be a link (.claude/skills to .agents/skills, so two engines share it), and git adds
+    a file only by its real path; None when that is outside root."""
+    root, at = Path(root).resolve(), Path(root) / rel
+    at = at.parent.resolve() / at.name
+    return at.relative_to(root).as_posix() if at.is_relative_to(root) else None
+
+
 def ade_cmd():
     """The absolute, quoted path of PATH's ade when it runs this same kit, so a hook from a shell whose PATH lacks the
     install dir (uv's "not on your PATH", exported for one command) still runs. Otherwise the absolute path of the ade that
@@ -94,9 +102,31 @@ def launcher():
     return f'"{Path(sys.executable).as_posix()}" -m ade'
 
 
+_MISS_END = "exit 2; }; "
+
+
+def hook_cmd(cmd, verb):
+    """The command a hook runs. A guard that fails closed (hook bash, hook read) first checks, on a POSIX shell, that the
+    ade it names exists; if not it refuses (exit 2) saying which path is missing and the cure, instead of the shell's
+    bare 'ade: not found'. Windows keeps the plain command (no portable form)."""
+    plain = f"{cmd} {verb}"
+    if os.name == "nt" or f" {verb}" not in _GUARDS or cmd[:1] != '"':
+        return plain
+    path, _, rest = cmd[1:].partition('"')
+    checks = [("-x", path)]
+    if rest.strip() == "-m ade":  # "<python>" -m ade: what goes missing is the package folder (found now, at install time)
+        checks.append(("-d", Path(__file__).resolve().parent.as_posix()))
+    elif rest.strip()[:1] == '"':  # "<python>" "<bin/ade>": the script
+        checks.append(("-x", rest.strip()[1:].partition('"')[0]))
+    return "".join(f'[ {t} "{p}" ] || {{ echo "ade is missing at {p} (ADE refuses every tool call until it is back): '
+                   f'run ade init from your own terminal" >&2; {_MISS_END}' for t, p in checks) + plain
+
+
 def _ours(cmd):
     # Any form ade_cmd() ever wrote, or an earlier install's kit path (`'/path/to/kit/bin/ade' hook brief`).
     cmd = cmd.strip()
+    if cmd.startswith("[ -") and _MISS_END in cmd:  # hook_cmd()'s missing-ade checks ahead of the real command
+        cmd = cmd.rpartition(_MISS_END)[2]
     q = cmd[:1] if cmd[:1] in "'\"" else ""
     first, _, rest = cmd[1:].partition(q) if q else cmd.partition(" ")  # an unbalanced quote leaves rest empty
     if q and Path(first.replace("\\", "/")).stem.lower().startswith("py") and rest.lstrip()[:1] == q:  # "<python>" "<bin/ade>" verb
@@ -171,7 +201,7 @@ def _add_hooks(existing):
     out, cmd = dict(existing), ade_cmd()
     hooks = _strip(out.get("hooks", {}))
     for event, matcher, verb in HOOKS:
-        entry = {"hooks": [{"type": "command", "command": f"{cmd} {verb}"}]}
+        entry = {"hooks": [{"type": "command", "command": hook_cmd(cmd, verb)}]}
         hooks.setdefault(event, []).append({"matcher": matcher, **entry} if matcher else entry)
     out["hooks"] = hooks
     return out
@@ -237,7 +267,7 @@ def codex_flags():
     by, cmd = {}, ade_cmd()
     for event, matcher, verb in HOOKS:
         blk = ', onFailure = "block"' if f" {verb}" in _GUARDS else ""
-        h = f'hooks = [{{ type = "command", command = {json.dumps(f"{cmd} {verb}")}{blk} }}]'
+        h = f'hooks = [{{ type = "command", command = {json.dumps(hook_cmd(cmd, verb))}{blk} }}]'
         by.setdefault(event, []).append("{ " + (f"matcher = {json.dumps(matcher)}, " if matcher else "") + h + " }")
     return [a for ev, groups in by.items() for a in ("-c", f"hooks.{ev}=[{', '.join(groups)}]")]
 
@@ -323,7 +353,7 @@ def codex_untrusted(ctx):
     for event, matcher, verb in HOOKS:
         g = seen[event] = seen.get(event, -1) + 1
         key = f"/<session-flags>/config.toml:{_snake(event)}:{g}:0"
-        if not check(key, event, matcher, f"{cmd} {verb}"):
+        if not check(key, event, matcher, hook_cmd(cmd, verb)):
             out["lanes"].append(key)
     return out
 
@@ -429,10 +459,19 @@ def _agents_md(ctx, existing):
 
 KEPT = "kept from .claude/settings.json"  # the reason firstrun.chosen writes beside a rule init carried over
 
-def _gitignore(existing):
+def _ignored(ctx):
+    """The .gitignore lines init adds: IGNORED, the same by its real name where a folder on its way is a link, which is all git goes by,
+    and the graph let back in where the project's own rule (*.json) hides it: every lane commits it."""
+    real = [own_name(ctx.root, x) for x in IGNORED]
+    out = ctx.cfg["graph"]["out"]
+    hidden = not git(ctx.root, "check-ignore", "-q", out, check=False).returncode
+    return [*IGNORED, *(r + "/" * x.endswith("/") for x, r in zip(IGNORED, real) if r and r != x.rstrip("/")), *[f"!/{out}"] * hidden]
+
+
+def _gitignore(ctx, existing):
     have = existing.splitlines()
     # The flight band is a per-machine copy of a kit mod: ignored, so no graph build (init's or land's) ever sees it.
-    add = [x for x in IGNORED if x not in have]
+    add = [x for x in _ignored(ctx) if x not in have]
     return existing if not add else (existing.rstrip("\n") + "\n" if existing.strip() else "") + "\n".join(add) + "\n"
 
 
@@ -450,6 +489,21 @@ def _lf(ctx):
 def _gitattributes(ctx, existing):
     have = existing.splitlines()
     add = [x for x in _lf(ctx) if x not in have]
+    return existing if not add else (existing.rstrip("\n") + "\n" if existing.strip() else "") + "\n".join(add) + "\n"
+
+
+def _generated(ctx):
+    """The files ade init and ade graph write whole, as .prettierignore lines."""
+    return [f"/{x}" for x in (ctx.cfg["graph"]["out"], "AGENTS.md", ".claude/agents/ade-*.md", ".claude/skills/ade/", ".agents/skills/ade/")]
+
+
+def _prettierignore(ctx, existing):
+    """In a repo that uses Prettier, ADE's generated files are left out of it: reformatted, they never again match what init
+    writes, and unformatted they fail the repo's own `prettier --check`."""
+    pj = ctx.root / "package.json"
+    if not (any(ctx.root.glob(".prettierrc*")) or any(ctx.root.glob("prettier.config.*")) or (pj.is_file() and '"prettier"' in host.read(pj, errors="replace"))):
+        return existing
+    add = [x for x in _generated(ctx) if x not in existing.splitlines()]
     return existing if not add else (existing.rstrip("\n") + "\n" if existing.strip() else "") + "\n".join(add) + "\n"
 
 
@@ -517,8 +571,10 @@ def removal(ctx):
     attrs = "".join(x + "\n" for x in (cur(".gitattributes") or "").splitlines() if x not in _lf(ctx))
     gout = ctx.cfg["graph"]["out"]  # a graph file ade did not write (a project's own graph.json) stays
     out += [(".gitattributes", attrs or None)] + ([(gout, None)] if '"generated_by": "ade graph"' in (cur(gout) or "") else [])
+    quiet = "".join(x + "\n" for x in (cur(".prettierignore") or "").splitlines() if x not in _generated(ctx))
+    out.append((".prettierignore", quiet or None))
     ign = cur(".gitignore") or ""
-    left = "".join(x + "\n" for x in ign.splitlines() if x not in IGNORED or x == ".ade/")  # the person's own lines stay; .ade/ stays ignored while its records do
+    left = "".join(x + "\n" for x in ign.splitlines() if x not in (*_ignored(ctx), f"!/{gout}") or x == ".ade/")  # the person's own lines stay; .ade/ stays ignored while its records do
     if ign:
         out.append((".gitignore", left or None))
     out += [(MIRROR, None)] if (cur(MIRROR) or "").startswith("# Generated by ade init") else []
@@ -562,8 +618,10 @@ def plan(ctx, first="", with_graph=True):
         p = ctx.root / rel
         return host.read(p) if p.is_file() else ""
 
-    files = [("ade.toml", cur("ade.toml") or first), (".gitignore", _gitignore(cur(".gitignore"))),
+    files = [("ade.toml", cur("ade.toml") or first), (".gitignore", _gitignore(ctx, cur(".gitignore"))),
              (".gitattributes", _gitattributes(ctx, cur(".gitattributes")))]
+    if quiet := _prettierignore(ctx, cur(".prettierignore")):
+        files.append((".prettierignore", quiet))
     existing = read_json(cur(".claude/settings.json"), ".claude/settings.json")
     files.append((".claude/settings.json", json.dumps(settings(ctx, existing), indent=2) + "\n"))
     local = read_json(cur(LOCAL), LOCAL)

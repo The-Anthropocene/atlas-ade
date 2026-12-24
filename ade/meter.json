@@ -34,11 +34,11 @@
   "weights": {
     "opus": {
       "value": 1.0,
-      "status": "identified (Opus 5 and 5.5 equal)"
+      "status": "identified (Opus 5 and 5.5 equal; 5.6 not measured, assumed the same)"
     },
     "sonnet": {
       "value": 0.69,
-      "status": "measured 2026-12-05"
+      "status": "measured 2026-12-05 on Sonnet 5.5; 5.6 not measured, assumed the same"
     },
     "haiku": {
       "value": 0.2,

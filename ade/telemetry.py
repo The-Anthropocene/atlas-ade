@@ -67,6 +67,36 @@ def _week(limits):
     return w["used_percent"] / 100, at.isoformat(timespec="seconds") if at else None
 
 
+def _model_events(objs):
+    """Fields for a claude stream whose main thread was answered by another model than its init event named, or declined:
+    asked_model, plus served_model and switched (the reason), or declined (the reason). An ordinary call gives {}."""
+    asked = answered = why = pending = refused = None
+    for obj in objs:
+        if obj.get("parent_tool_use_id"):
+            continue  # a helper agent's own model is not the call's
+        kind = obj.get("type")
+        sub = obj.get("subtype") if kind == "system" else None
+        if sub == "init":
+            asked = obj.get("model")
+        elif sub == "model_refusal_fallback":
+            asked, why = asked or obj.get("original_model"), sub
+        elif sub == "model_refusal_no_fallback":
+            asked, pending = asked or obj.get("original_model"), sub
+        elif kind == "assistant" and isinstance(msg := obj.get("message"), dict):
+            who = msg.get("model")
+            if isinstance(who, str) and who != "<synthetic>" and msg.get("stop_reason") != "refusal":
+                pending = None  # a later answer
+                if asked and who.split("[")[0] != asked.split("[")[0]:  # init may carry a [1m] suffix
+                    answered = who
+        elif kind == "result" and obj.get("stop_reason") == "refusal":
+            refused = "stop_reason refusal"
+    if declined := refused or pending:
+        return {"asked_model": asked, "declined": declined}
+    if answered:
+        return {"asked_model": asked, "served_model": answered, "switched": why or "unreported"}
+    return {}
+
+
 def parse(stdout):
     """(the call's answer text, its usage fields). A provider that reports nothing gives the raw text and no counts,
     never zeros: an instrument that reads 0 over nothing is lying.
@@ -109,6 +139,7 @@ def parse(stdout):
             u = msg["usage"] if isinstance(msg.get("usage"), dict) else {}  # agent_end repeats every turn, so it is not read
             steps.append({"cost": (u.get("cost") or {}).get("total", 0), "tokens": {**u, "cache": {"read": u.get("cacheRead", 0), "write": u.get("cacheWrite", 0)}}})
             text = "".join(c.get("text", "") for c in msg.get("content") or [] if isinstance(c, dict) and c.get("type") == "text")
+            fields["failed"] = 1 if msg.get("stopReason") == "error" else None  # a refused call: Pi exits 0 all the same; a retry that works clears it
             fields["served_model"] = msg.get("model") if isinstance(msg.get("model"), str) and msg["model"] else fields.get("served_model")
         if isinstance(obj.get("usage"), dict):
             usage = obj["usage"]  # the last report is the call's total (a stream's assistant events nest theirs in message)
@@ -139,6 +170,10 @@ def parse(stdout):
                       turns=len(steps))
         if all(isinstance(s.get("cost"), (int, float)) for s in steps):
             fields["cost"] = round(sum(s["cost"] for s in steps), 6)
+    fields.update(_model_events(objs))
+    if "declined" in fields:
+        text = ""  # a declined call has no answer, whatever text it carries
+        fields.pop("served_model", None)  # and no model served it
     return text, {k: v for k, v in fields.items() if v is not None}
 
 

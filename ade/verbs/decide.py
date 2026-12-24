@@ -9,7 +9,7 @@ import sys
 from datetime import timedelta
 
 from ade import config, decisions, host, records
-from ade.decisions import FORMS, REVIEW_DAYS, book, line, queue, state, waiting, waiting_line, when, who
+from ade.decisions import FORMS, REVIEW_DAYS, choice, book, line, queue, state, waiting, waiting_line, when, who
 from ade.lib.agent import answerer
 from ade.lib.askcard import warn_unlinked
 from ade.gitx import git
@@ -265,6 +265,18 @@ def desk(ctx):
                 print(e)
 
 
+def known(ctx, id):
+    """The decision with this id; an id not in the local records is looked for once more after reconciling the remote's."""
+    decs = records.merged(ctx, "decision")
+    if id not in decs:
+        records.sync(ctx)
+        decs = records.merged(ctx, "decision")
+    d = decs.get(id)
+    if d is None:
+        refuse("decide.incomplete", f"{id} is not in this checkout's records or the remote's", "see open questions with `ade decide --queue`")
+    return d
+
+
 def run(args, cwd):
     ctx = config.load(cwd)
     if not (args.text or args.path or args.ask or args.answer or args.note or args.list or args.desk or args.show or args.retire or args.import_file or args.rulings or args.rec or args.default or args.by):
@@ -288,9 +300,7 @@ def run(args, cwd):
         print(f"{args.retire} retired: {args.why}")
         return 0
     if args.show:
-        d = records.merged(ctx, "decision").get(args.show)
-        if d is None:
-            refuse("decide.incomplete", f"no decision {args.show}", "ade decide --list")
+        d = known(ctx, args.show)
         show(d)
         if d["text"] not in line(d):
             print(d["text"])
@@ -305,13 +315,13 @@ def run(args, cwd):
         if args.queue and not rows:
             print("no open questions")
         if args.queue and rows:
-            print(f"answer with: ade decide --answer {rows[0]['id']} \"the answer\"")
+            print(choice(rows[0]))
         if args.queue and (w := waiting_line(ctx)):
             print(w)
         return 0
     if args.note:
-        d = records.merged(ctx, "decision").get(args.note)
-        if d is None or state(d) != "open" or d.get("kind") != "question" or not (args.text or "").strip():
+        d = known(ctx, args.note)
+        if state(d) != "open" or d.get("kind") != "question" or not (args.text or "").strip():
             refuse("decide.incomplete", f"{args.note} is not an open question, or the note text is missing",
                    "see open questions with `ade decide --queue`, then: ade decide --note ID \"the note\"")
         notes = [*(d.get("notes") or []), {"date": records.today().isoformat(), "by": who(), "text": args.text.strip()}]
@@ -319,17 +329,16 @@ def run(args, cwd):
         print(f"{d['id']} noted; still open")
         return 0
     if args.answer:
-        d = records.merged(ctx, "decision").get(args.answer)
-        nxt = next((q["id"] for q in queue(ctx)), "dN")  # the cure names a question still open, never one already answered
+        d = known(ctx, args.answer)
+        nq = next(iter(queue(ctx)), None)  # the cure names a question still open, never one already answered
+        nxt = "see open questions with `ade decide --queue`" + (f"; {choice(nq)}" if nq else "")
         if d is not None and state(d) == "retired":
-            refuse("decide.incomplete", f"{args.answer} is retired ({d['why']}); a retired ruling takes no answer",
-                   f"see open questions with `ade decide --queue`, then: ade decide --answer {nxt} \"the answer\"")
+            refuse("decide.incomplete", f"{args.answer} is retired ({d['why']}); a retired ruling takes no answer", nxt)
         if d is not None and state(d) in ("ruling", "proposal") and d in waiting(ctx) and args.text:
             review_answer(ctx, d, args.text)
             return 0
         if d is None or state(d) in ("ruling", "proposal") or not (args.text or "").strip():
-            refuse("decide.incomplete", f"{args.answer} is not a question, or the answer text is missing",
-                   f"see open questions with `ade decide --queue`, then: ade decide --answer {nxt} \"the answer\"")
+            refuse("decide.incomplete", f"{args.answer} is not a question, or the answer text is missing", nxt)
         if not accepts(d, args.text):
             refuse("decide.incomplete", f"{d['rec']} cannot read the answer {args.text!r}",
                    "answer with one of: " + " | ".join(f"ade decide --answer {args.answer} " + (f'"{f}"' if ":" in f else f) for f in FORMS[d["rec"]]))

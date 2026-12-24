@@ -42,6 +42,14 @@ files = []
 needs = ["review"]
 leans-on = ["orca"]
 
+[sandbox]
+group = "loop"
+what = "Claude Code's own sandbox around each Claude lane, where the system has one; off, your own Claude Code settings decide"
+keys = []
+files = []
+needs = []
+leans-on = []
+
 [skill]
 group = "cockpit"
 what = "the generated ADE skill (.claude/skills/ade/SKILL.md and .agents/skills/ade/SKILL.md for Codex) telling an agent how to run and configure ADE"

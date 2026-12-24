@@ -1,7 +1,7 @@
 # id: ade.verbs.status
 # what: one-line state for the Claude Code status line: repo, open cards, last stage outcome
 # cmd: ade status [--line]
-# reads: git worktree list and status of each lane, .ade/records.jsonl, .ade/grep-notes.jsonl, the status-line JSON Claude Code sends on stdin (rate_limits), .ade/lanes/CARD.lock (a run that died: "cut off: cN ...")
+# reads: git worktree list and status of each lane, .ade/records.jsonl, the status-line JSON Claude Code sends on stdin (rate_limits), .ade/lanes/CARD.lock (a run that died: "cut off: cN ...")
 # writes: the per-user ade/meters.jsonl in the machine config folder, via telemetry (Claude's five-hour and weekly use, when the status line is handed them)
 import json
 import sys
@@ -44,9 +44,6 @@ def run(args, cwd):
         for c, sha in digest.reverted(ctx, "7 days ago").items():
             if records.merged(ctx, "card").get(c, {}).get("status") == "landed":
                 print(f"{c} landed, then reverted on trunk at {sha}")
-        note = grep_notes(ctx)
-        if note:
-            print(note)
         for row in cut_off(ctx):
             print(row)
 
@@ -86,37 +83,6 @@ def lanes(ctx):
             dirty = "dirty" if gitx.git(path, "status", "--porcelain", check=False).stdout.strip() else "clean"
             rows.append(f"  {card} · {age(time.time() - born)} · {dirty}")
     return rows
-
-
-def grep_notes(ctx):
-    """'grep notes: N noted, A acted on (P%): R opened the file, T opened a named test' from the hook's counter; ''
-    when missing, empty or unreadable. A note is joined to reads by its lane (worktree top; the cwd or session on an old row)."""
-    shown, read, tests = set(), set(), {}
-    try:
-        text = (ctx.state / "grep-notes.jsonl").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    for raw in text.splitlines():
-        try:
-            row = json.loads(raw)
-            lane = str(row.get("top") or row.get("cwd") or row["session"])
-            if isinstance(row.get("shown"), list):
-                shown.update((lane, str(f)) for f in row["shown"])
-                t = row.get("tests") or []  # {file: [tests]}; a list on an old row is pooled over its files
-                for f in row["shown"]:
-                    tests.setdefault((lane, str(f)), set()).update(
-                        str(x) for x in (t.get(f, []) if isinstance(t, dict) else t))
-            elif isinstance(row.get("read"), str):
-                read.add((lane, row["read"]))
-        except (ValueError, KeyError, TypeError):
-            continue  # a malformed row is skipped
-    if not shown:
-        return ""
-    opened = {s for s in shown if s in read}
-    named = {s for s in shown if s not in opened and any((s[0], t) in read for t in tests.get(s, ()))}
-    n, a = len(shown), len(opened | named)
-    return (f"grep notes: {n} noted, {a} acted on ({round(100 * a / n)}%): {len(opened)} opened the file, "
-            f"{len(named)} opened a named test")
 
 
 def line(ctx):

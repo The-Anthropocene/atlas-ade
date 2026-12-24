@@ -86,20 +86,6 @@ def add(p):
     z.add_argument("--until", required=True, help="YYYY-MM-DD, or Nd")
 
 
-def _sync(ctx):
-    if os.environ.get("ADE_ROLE"):  # a lane's git dirs may be unwritable; the records ref is reconciled outside it
-        return
-    # fetch only moves the remote-tracking ref; fold its tip into the local ade-records so the next id is not one the remote holds
-    records.fetch(ctx)
-    name = ctx.cfg.get("git", {}).get("remote", "origin")
-    tip = git(ctx.root, "rev-parse", "-q", "--verify", f"refs/remotes/{name}/{records.BRANCH}", check=False).stdout.strip()
-    if tip:
-        from ade.stages import lane  # here, not at the top: keeps the import order push.py uses
-        for old, new in records.reconcile(ctx, tip).items():
-            lane.rename(ctx, old, new)
-            ctx.renumbered[old] = new
-
-
 BIG_REPO = 300  # files; past this the draft prompt lists folders and sentence-matching files only
 
 
@@ -121,7 +107,7 @@ def _listing(gfiles, sentence):
 
 
 def draft(ctx, sentence):
-    _sync(ctx)
+    records.sync(ctx)
     g = graph.load(ctx.root, ctx.cfg) or {"files": {}}
     files = _listing(g["files"], sentence)
     t = ctx.cfg["tests"]
@@ -205,12 +191,17 @@ def _warn_proofs(proofs):
                   file=sys.stderr)
 
 
-def _hold(ctx, c, reason):
+def _hold(ctx, c, reason, builder=None, agent=False):
+    """Hold a card with a retry question; agent=True means the question is an agent's to answer, not a person's."""
     if (open_q := next((d for d in decisions.queue(ctx) if d.get("card") == c["id"]), None)):
+        if builder:  # usage rows are machine-local; keep the builder on the open question so another seat's review pick finds it
+            records.append(ctx, "decision", {"id": open_q["id"], "card": c["id"], "builder": builder})
         print(f"{c['id']}  already held; release: {decisions.release(open_q)}")
         return
     held = records.append(ctx, "decision", {"text": f"{c['id']} held: {reason}", "paths": c["paths"],
-                                            "kind": "question", "rec": "retry", "card": c["id"]}, prefix="d")
+                                            "kind": "question", "rec": "retry", "card": c["id"],
+                                            **({"builder": builder} if builder else {}),
+                                            **({"answerer": "agent"} if agent else {})}, prefix="d")
     print(f"{c['id']}  held; release: {decisions.release(held)}")
 
 
@@ -246,7 +237,7 @@ def run(args, cwd):
         if args.profile and args.profile not in names:
             refuse("card.profile", f"no role defines a profile {args.profile!r}",
                    f"use one of: {', '.join(names)}" if names else "define [roles.<role>.profiles.<name>] in ade.toml first")
-        _sync(ctx)
+        records.sync(ctx)
         _warn_paths(ctx, args.path)
         _warn_proofs(args.proof or [])
         same = next((c for c in records.merged(ctx, "card").values()
@@ -361,7 +352,9 @@ def run(args, cwd):
         for r in records.read(ctx, "journal"):  # the stops conduct retried on the way, one row each
             if (r["card"], r.get("stage"), r.get("outcome")) == (c["id"], "conduct", "retried"):
                 print(f"retried {r['at'][:10]}: {r['note']}")
-        if note := handover.prior_work(ctx, c, records.read(ctx, "journal")):
+        if held := handover.held_line(ctx, c):
+            print(held)
+        elif note := handover.prior_work(ctx, c, records.read(ctx, "journal")):
             print(note)
         nxt = _next(ctx, c)
         if nxt:

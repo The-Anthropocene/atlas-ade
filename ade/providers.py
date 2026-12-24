@@ -17,7 +17,7 @@ import time
 import tomllib
 from pathlib import Path
 
-from ade import config, decisions, guard, host, install, records, telemetry
+from ade import config, decisions, guard, host, install, parts, records, telemetry
 from ade.refuse import refuse
 
 STAGE = {"builder": "build", "reviewer": "review"}
@@ -112,8 +112,14 @@ PASS_NEVER = ("ANTHROPIC_API_KEY", *KEY_GLOBS, "CLAUDE_CODE_REMOTE", "CLAUDE_COD
 AUTH_ENV = {"claude": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"), "codex": ("OPENAI_API_KEY", "CODEX_API_KEY"), "opencode": ("OPENROUTER_API_KEY",), "grok": ("XAI_API_KEY", "GROK_CODE_XAI_API_KEY"), "agy": ("GEMINI_API_KEY",), "pi": ("OPENROUTER_API_KEY",)}
 
 
+# An engine's plan login kept from the host (claude setup-token); not an API key, so not in AUTH_ENV's billing warnings.
+LOGIN_ENV = {"claude": ("CLAUDE_CODE_OAUTH_TOKEN",)}
+
+
 def _scrubbed(spec, k, name=None):
     """True when a call drops host variable k: a key, token or secret glob (bar the engine's own auth variable), or a scrub_env glob that pass_env does not keep."""
+    if k in LOGIN_ENV.get(name, ()):
+        return False
     if k not in AUTH_ENV.get(name, ()) and any(fnmatch.fnmatchcase(k.upper(), g) for g in KEY_GLOBS):
         return True
     if any(v == "env:" + k for v in spec.get("secrets", {}).values()):  # an env:NAME source never also passes under its own name
@@ -189,8 +195,8 @@ def _switch(there, card_id):
     return f"ADE_PROVIDER={there[0]} ade loop {card_id}"
 
 
-CAPACITY = ("overloaded_error", "529 overloaded", "selected model is at capacity",
-            "you've hit your usage limit", "usage limit reached", "hit your limit")  # claude's and codex's own words; the last three are a plan's 5-hour or weekly allowance
+CAPACITY = re.compile("overloaded_error|529 overloaded|selected model is at capacity|usage limit reached"
+                      r"|you(?:['’]ve| have) hit your (?:\S+ ){0,3}limit")  # claude's and codex's own words; the last is a plan's allowance: usage, session, weekly, Opus, monthly spend
 CREDIT = "credit balance is too low"  # claude's synthetic answer (model '<synthetic>', 0 tokens) when the key is out of credit
 
 
@@ -249,24 +255,53 @@ def _secret_ok_files(cwd, globs):
     return sorted(found)
 
 
+def _can_sandbox():
+    """True where Claude Code's own sandbox works. On Linux it needs socat, bwrap and leave for bwrap to make namespaces. An Ubuntu
+    desktop has bwrap alone, and Claude Code told to sandbox (failIfUnavailable) then refuses to start."""
+    if not sys.platform.startswith("linux"):
+        return sys.platform == "darwin"
+    return bool(shutil.which("socat")) and os.system("bwrap --unshare-user --unshare-net --dev-bind / / true 2>/dev/null") == 0
+
+
 def _lane_settings(ctx, card_id, cwd):
-    """.ade/lanes/<card>.settings.json: the permission rules, and where Claude Code can sandbox (macOS, Linux with bwrap)
-    a read sandbox denying [guards] secrets. Given by --settings, the rules hold in a checkout that is not a trusted folder."""
+    """.ade/lanes/<card>.settings.json: the permission rules, and where Claude Code can sandbox (_can_sandbox)
+    a read sandbox denying [guards] secrets. Given by --settings, the rules hold in a checkout that is not a trusted folder.
+    With the sandbox part off, the person's own Claude Code settings decide; the file rules stay, so ADE's verbs work in theirs."""
     cfg = ctx.cfg
     settings = {"permissions": {"allow": list(cfg["permissions"].get("allow", {})), "deny": install._denied(ctx)},
                 "autoMemoryEnabled": False}  # a lane's context is the repo, the records and the card, never the host's memory
-    if sys.platform == "darwin" or (sys.platform.startswith("linux") and shutil.which("bwrap")):
+    on = "sandbox" not in parts.off(cfg)
+    if _can_sandbox():
         form = lambda gs: [g if g.startswith(("/", "~/")) else "/**/" + g for g in gs]
-        settings["sandbox"] = {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
+        settings["sandbox"] = {**({"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False} if on else {}),
                                "filesystem": {"denyRead": form(cfg["guards"]["secrets"]),
                                               "allowRead": form([g for g in cfg["guards"].get("secret_ok", []) if not g.startswith(guard.TRACKED)])
                                               + _secret_ok_files(cwd, cfg["guards"].get("secret_ok", [])),
                                               "allowWrite": _state_writes(ctx)}}
+    elif on and sys.platform.startswith("linux") and shutil.which("bwrap"):  # bwrap without socat or namespaces: say it, not silence
+        print("claude lane: no OS sandbox here (Claude Code's needs socat and bwrap namespaces); ADE's hooks alone guard [guards] secrets",
+              file=sys.stderr)
+    if not _wires_hooks(ctx, cwd):  # a repo never ade init-ed (ADE's own scratch clone) still gets the briefs and guards
+        settings["hooks"] = install._fail_closed(install._add_hooks({}))["hooks"]
     p = ctx.state / "lanes" / f"{card_id}.settings.json"
     p.parent.mkdir(parents=True, exist_ok=True)
     with host.opentext(p, "w") as f:
         f.write(json.dumps(settings, indent=2) + "\n")
     return p
+
+
+def _wires_hooks(ctx, cwd):
+    """True when the repo's own Claude settings (project or local, in the lane tree or the root) already run an ADE hook."""
+    for base in {Path(cwd), Path(ctx.root)}:
+        for rel in (".claude/settings.json", install.LOCAL):
+            try:
+                data = json.loads((base / rel).read_text())
+            except (OSError, ValueError):
+                continue
+            if any(install._ours(h.get("command", "")) for v in (data.get("hooks") or {}).values() if isinstance(v, list)
+                   for e in v if isinstance(e, dict) for h in e.get("hooks", [e]) if isinstance(h, dict)):
+                return True
+    return False
 
 
 def _answered(out):
@@ -282,7 +317,7 @@ def _answered(out):
 
 
 def _last_error_event(out):
-    """The message of the last `error` / `turn.failed` JSON event on stdout (codex's real cause) or claude's `result` event with is_error true, else ''."""
+    """The message of the last `error` / `turn.failed` JSON event on stdout (codex's real cause), claude's `result` event with is_error true or Pi's failed turn, else ''."""
     msg = ""
     for line in (out or "").splitlines():
         try:
@@ -291,6 +326,8 @@ def _last_error_event(out):
             continue
         if isinstance(ev, dict) and ev.get("type") == "result" and ev.get("is_error") and isinstance(ev.get("result"), str) and ev["result"].strip():
             msg = ev["result"].strip().splitlines()[-1]  # claude's own cause, e.g. "Not logged in · Please run /login"
+        elif isinstance(ev, dict) and ev.get("type") == "message_end" and (ev.get("message") or {}).get("stopReason") == "error":  # Pi: the HTTP status, then words or a JSON body
+            msg = re.sub(r'\{.*?"message": ?"((?:[^"\\]|\\.)*)".*', r"\1", str(ev["message"].get("errorMessage") or "")).strip().split("\n")[0]
         elif isinstance(ev, dict) and ev.get("type") in ("error", "turn.failed"):
             err = ev.get("error")
             m = ev.get("message") or (err.get("message") if isinstance(err, dict) else None)
@@ -300,7 +337,7 @@ def _last_error_event(out):
 
 
 def _is_429(line):
-    """True when a line holds a JSON error (top level, or under error/data) whose status or statusCode is 429 or RESOURCE_EXHAUSTED."""
+    """True when a line holds a JSON error (top level, or under error/data) whose status, statusCode or api_error_status (claude) is 429 or RESOURCE_EXHAUSTED."""
     i = line.find("{")
     try:
         obj = json.JSONDecoder().raw_decode(line[i:])[0] if i >= 0 else None
@@ -311,7 +348,7 @@ def _is_429(line):
     err = obj.get("error") if isinstance(obj.get("error"), dict) else {}
     for src in (obj, *(o for o in (err, obj.get("data"), err.get("data")) if isinstance(o, dict))):
         for k, v in src.items():  # keys compared lowercased: _call hands over lowercased lines, so statusCode arrives as statuscode
-            if str(k).lower() in ("status", "statuscode") and str(v).strip().lower() in ("429", "resource_exhausted"):
+            if str(k).lower() in ("status", "statuscode", "api_error_status") and str(v).strip().lower() in ("429", "resource_exhausted"):
                 return True
     return False
 
@@ -364,6 +401,16 @@ def effort_args(ctx, role, name, card=None):
     return [a.format(level) for a in EFFORT_FLAG[name]] if level else []
 
 
+@functools.cache
+def _opencode2(exe):
+    """True for OpenCode 2 and later: its `run` has no --variant flag, and the level goes on the model, as provider/model#level."""
+    try:
+        out = subprocess.run(host.which([exe, "--version"]), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False  # a missing engine has its own stop
+    return int((re.search(r"\d+", out) or ["1"])[0]) > 1  # "1.19.6", "opencode v2.6.7"
+
+
 COMPACT_KEYS = (("auto_compact_token_limit", "model_auto_compact_token_limit"), ("context_window", "model_context_window"))
 
 
@@ -377,6 +424,9 @@ def argv_for(ctx, role, name, prompt, cwd, card, extra=(), settings=None):
     """The engine argv of one call before host.which and the OS guard: [providers.<name>] cmd filled with prompt, model
     and the lane_mode's flags, then effort, compaction, the role's args, extra, and --settings <settings> when lane_settings is on."""
     spec, model = ctx.cfg["providers"][name], role_cfg(ctx, role, card)["models"][name]
+    effort = effort_args(ctx, role, name, card)
+    if name == "opencode" and effort and _opencode2(spec["cmd"][0]):
+        model, effort = f"{model}#{effort[-1]}", []
     mode = ctx.cfg["permissions"]["lane_mode"]
     # A provider with a modes table gets the flag list for this lane_mode (an unlisted mode falls to "default"); without one, the mode string.
     if "modes" in spec:
@@ -393,7 +443,7 @@ def argv_for(ctx, role, name, prompt, cwd, card, extra=(), settings=None):
             host.write(pf, prompt)
         cmd = [a.replace("{prompt_file}", str(pf)) for a in cmd]
     argv = host.substitute([a.replace("{prompt}", prompt) for a in cmd], mode=mode)
-    argv += effort_args(ctx, role, name, card) + compaction_args(ctx, name) + role_cfg(ctx, role, card).get("args", {}).get(name, []) + list(extra)
+    argv += effort + compaction_args(ctx, name) + role_cfg(ctx, role, card).get("args", {}).get(name, []) + list(extra)
     if name == "claude":  # added to Claude Code's own prompt, never replacing it; no subagents unless the seat opts in
         sp = system_prompt_file(ctx, role, card)
         argv += ["--append-system-prompt-file", str(sp)] if sp else []
@@ -569,7 +619,7 @@ def _call(ctx, role, prompt, cwd, card, extra=(), session=None, name=None):
         refuse("provider.setup", f"no [providers.{name}] cmd or {role} model for {name} in ade.toml",
                f"configured engines: {', '.join(ctx.cfg['providers'])}; add both to ade.toml, or set ADE_PROVIDER=fake to rehearse")
     lane = _lane_settings(ctx, card["id"], cwd) if spec.get("lane_settings") else None
-    sandbox = "claude" if lane and '"sandbox"' in host.read(lane) else None
+    sandbox = "claude" if lane and '"failIfUnavailable"' in host.read(lane) else None
     argv = argv_for(ctx, role, name, prompt, cwd, card, extra, lane)
     if not shutil.which(argv[0]):
         there = _on_path(ctx, name)
@@ -617,6 +667,8 @@ def _call(ctx, role, prompt, cwd, card, extra=(), session=None, name=None):
             refuse("provider.failed", f"{name} could not start: {e.strerror or e}",
                    f"shrink the prompt, or `ade loop {card['id']}`")
         job = host.job_new(proc)  # Windows: the engine's tree lives in a Job Object, ended below (None elsewhere)
+        if sys.stdout.isatty():  # a person at the terminal: the next line is minutes away, and silence reads as a hang
+            print(f"{STAGE.get(role, role):<7} {name} is working; to follow it, in another terminal: ade watch {card['id']}", flush=True)
         # Besides the timeout, ade watches the lane log's size: no new byte for `stall` seconds (0 = off) is a silent engine.
         stall, begun, seen, grew, silent = spec.get("stall", 0), time.monotonic(), start, time.monotonic(), False
         scanned, bg = start, None  # opencode 2.x: a background_wait event means the answer is in and a moved job keeps the process alive
@@ -654,6 +706,11 @@ def _call(ctx, role, prompt, cwd, card, extra=(), session=None, name=None):
             proc.kill()
             err = proc.communicate()[1]  # reap
             r = None
+        except BaseException:  # ade is being stopped: the engine has a group of its own, so it would work on alone
+            host.stop_tree(proc, job)
+            telemetry.record(ctx, card["id"], STAGE.get(role, role), role, name, model, time.monotonic() - started,
+                             {"failed": "stopped"}, profile=prof)
+            raise
     if r is None:  # a hung engine is a stop like any failed call, never a traceback
         _keep_stderr(ctx, card, err)
         telemetry.record(ctx, card["id"], STAGE.get(role, role), role, name, model, time.monotonic() - started,
@@ -696,7 +753,17 @@ def _call(ctx, role, prompt, cwd, card, extra=(), session=None, name=None):
               "(see https://atlas-ade.dev/docs/run-lanes-on-api-credits/)", file=sys.stderr)
     # A failed call can still have spent; its row is written before the refusal, marked as failed.
     telemetry.record(ctx, card["id"], STAGE.get(role, role), role, name, model, time.monotonic() - started,
-                     {"served_model": None, **fields, "effort": effort_level(ctx, role, name, card), **({"failed": r.returncode} if r.returncode else {})}, profile=prof)
+                     {"served_model": None, **fields, "effort": effort_level(ctx, role, name, card), **({"failed": r.returncode or "declined"} if r.returncode or "declined" in fields else {})}, profile=prof)
+    if "declined" in fields:
+        refuse("provider.failed", f"{name} declined the call ({fields['declined']}, model {fields.get('asked_model') or model})",
+               f"set another model for that role, or `ade loop {card['id']} --model {role}={name}:MODEL`")
+    if "switched" in fields:
+        print(f"{role} on {card['id']}: asked {fields.get('asked_model') or model}, answered by {fields['served_model']} ({fields['switched']})", file=sys.stderr)
+    # Claude Code starts in its default mode, where each edit waits for a person, when a company's settings forbid the mode asked for.
+    asked = ctx.cfg["permissions"]["lane_mode"]
+    if name == "claude" and role == "builder" and fields.get("denied") and asked != "default" and '"permissionMode":"default"' in r.stdout:
+        refuse("provider.failed", f"Claude Code would not run this lane in {asked} mode (a company's settings can forbid it), so it refused {', '.join(fields['denied'])}",
+               f'set [permissions] lane_mode = "{"acceptEdits" if asked == "auto" else "auto"}" in ade.toml, then `ade loop {card["id"]}`')
     # An engine at capacity can exit 0, its few lines then read as a finished answer: a stop of its own, whatever the exit code.
     # Only a short answer can be that report: a long one may quote the error while discussing it, so it is not scanned.
     # With no parsed answer (text is the raw stdout, as for codex's error events) the last raw lines are all there is.
@@ -705,24 +772,28 @@ def _call(ctx, role, prompt, cwd, card, extra=(), session=None, name=None):
     answer = answer[-3:] if text is r.stdout else answer if len(answer) <= 3 else []
     if _answered(r.stdout):  # the engine said it succeeded: its answer may quote a limit phrase, so only stderr is read
         answer = []
+    key = next((k for k in AUTH_ENV["claude"] if name == "claude" and k in env and k not in spec.get("secrets", {})), None)  # a key the shell exports outranks the plan login
     if name == "claude" and any(CREDIT in line for line in answer):  # the answer alone: stderr noise must not hide or fake it
-        refuse("provider.credit", f"claude: {CREDIT} (the key [providers.claude] secrets names is out of credit)",
-               f"top up that key, then ade loop {card['id']}")
-    last = answer + (r.stderr or "").strip().lower().splitlines()[-3:]
-    for phrase in CAPACITY + ("http 429",):
-        if any(phrase in line for line in last) or (phrase == "http 429" and any(_is_429(line) for line in last)):
-            reset = next((l.strip() for l in answer if phrase in l and "reset" in l), "")  # the answer's own reset time, when it names one
-            refuse("provider.capacity", f"{name} is at capacity ({phrase!r})" + (f": {reset}" if reset else ""), f"wait, then `ade loop {card['id']}`" + (f"; or `{_switch(there, card['id'])}` runs it there now" if (there := _on_path(ctx, name)) else ""))
+        refuse("provider.credit", f"claude: {CREDIT} ({f'{key} from your shell' if key else 'the key or account this lane bills'} is out of credit)",
+               (f"unset {key} to use your Claude login instead, or top that key up" if key else "top it up") + f"; then `ade loop {card['id']}`")
+    own = _last_error_event(r.stdout) if r.returncode else ""  # a failed call's own words; a codex run that recovered keeps its error events
+    last = answer + [own.lower()] + (r.stderr or "").strip().lower().splitlines()[-3:]
+    hit = next((m[0] for line in last if (m := CAPACITY.search(line))), "")
+    if hit or re.match(r"429\b", own) or any(_is_429(line) for line in last + r.stdout.lower().splitlines()[-1:]):  # Pi's words start with the HTTP status; claude's last line is its result event, which holds it
+        said = own or next((l.strip() for l in answer if "reset" in l), hit or "http 429")  # the engine's words: when the allowance is back, or where to raise it
+        refuse("provider.capacity", f"{name} is at capacity: {_trim_error(said)}", f"wait, then `ade loop {card['id']}`" + (f"; or `{_switch(there, card['id'])}` runs it there now" if (there := _on_path(ctx, name)) else ""))
     if r.returncode:
-        tail = [_last_error_event(r.stdout)] if _last_error_event(r.stdout) else (r.stderr or r.stdout).strip().splitlines()[-1:] or ["no output"]
+        tail = [own] if own else (r.stderr or r.stdout).strip().splitlines()[-1:] or ["no output"]
         cure = f"read the lane at {cwd}, then `ade loop {card['id']}`"
         low = tail[0].lower()
-        if "model" in low and any(w in low for w in ("not supported", "unsupported", "unknown", "not found", "does not exist", "invalid model")):
+        if "model" in low and any(w in low for w in ("not supported", "unsupported", "unknown", "not found", "does not exist", "invalid model", "model unavailable")):
             cure = (f"update the {name} CLI (older versions do not know the newest model ids) or set [roles.{role}] models.{name} "
                     f"in ade.toml to a model it lists, then `ade loop {card['id']}`")
         if any(p in low for p in ("failed to authenticate", "oauth session expired", "not logged in", "/login", "not signed in")):
             step = "`claude auth login`" if name == "claude" else "sign it in again"
             cure = f"{name} is signed out: {step}, then `ade loop {card['id']}`"
+        if key and "invalid api key" in low:
+            cure = f"unset {key} to use your Claude login instead, or fix that key; then `ade loop {card['id']}`"
         refuse("provider.failed", f"{name} exited {r.returncode}: {_trim_error(tail[0])}", cure)  # trimmed after the cures read the full text
     return text
 

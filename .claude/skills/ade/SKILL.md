@@ -35,6 +35,8 @@ Start with `ade handover --role ROLE`. Verbs:
   `ade link [--dry-run] [--force]`
 - `ade loop`: drive a card through lane, build, review, test, land; journal each stage, stop at the first non-advance. Pilots: run it the way the `ade conduct` entry says.
   `ade loop CARD [--model ROLE=ENGINE:MODEL] [--effort ROLE=LEVEL] [--hold-land] [--theirs] [--json]`
+- `ade menu`: a read-only menu of the board, rulings and open questions, each row showing its CLI twin; a second door for people, never the only way
+  `ade menu`
 - `ade parts`: list the parts catalogue with each part's state; `set x=off` (or `x=on`) switches one in ade.toml and prints what it costs
   `ade parts [set ID=off|on [--why REASON]]`
 - `ade push`: push trunk, ade-records and checkpoint tags to the remote (under [git] push = "pr", only ade-records and tags, never trunk or its mirrors); fast-forward only, never forced; waits for .ade/land.lock (a landing in progress) first; --dry-run asks the remote without pushing

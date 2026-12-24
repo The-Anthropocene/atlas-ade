@@ -2,7 +2,7 @@
 # what: append-only typed JSONL records; only verbs call append, everything else reads
 # cmd: -
 # reads: .ade/records.jsonl, .ade/records-archive.jsonl
-# writes: .ade/records.jsonl, .ade/records-archive.jsonl (old non-durable rows), durable rows also to records.jsonl on the ade-records branch (not from inside a lane: ADE_ROLE set)
+# writes: .ade/records.jsonl, .ade/written (ids of rulings written in this clone), .ade/noticed, .ade/records-archive.jsonl (old non-durable rows), durable rows also to records.jsonl on the ade-records branch (not from inside a lane: ADE_ROLE set)
 import json
 import os
 import subprocess
@@ -44,6 +44,26 @@ def _adopt(ctx):
     if remote:
         git(ctx.root, "update-ref", f"refs/heads/{BRANCH}", remote, "0" * 40)
     return remote
+
+
+def _written_file(ctx):
+    return ctx.state / "written"
+
+
+def written(ctx):
+    """Ids of the decision rows written in this clone, or None for a clone that predates the list (nothing in it counts as inherited)."""
+    f = _written_file(ctx)
+    return set(f.read_text().split()) if f.is_file() else None
+
+
+def notice(ctx):
+    """Once per clone: the one line telling that its rule book holds rulings it never wrote; "" otherwise."""
+    mine, mark = written(ctx), ctx.state / "noticed"
+    if mine is None or mark.exists():
+        return ""
+    n = sum(1 for r in merged(ctx, "decision").values() if r.get("kind", "ruling") == "ruling" and not r.get("retired") and r["id"] not in mine)
+    mark.write_text("1")
+    return f"{n} ruling{'s' * (n > 1)} came with this repo: ade decide --rulings" if n else ""
 
 
 def _tip_and_text(ctx):
@@ -191,6 +211,7 @@ def _pull_local(ctx, text, moved, notes=()):
     # The local file follows the branch: our rows renumbered as the branch was, the other machine's rows added.
     p = _path(ctx)
     if not p.is_file():
+        _empty.discard(ctx.root)  # the branch may hold rows now: the next read restores the file from it
         return
     with host.opentext(p) as f:
         rows = [_rename(r, moved) for r in _rows(f)]
@@ -256,6 +277,20 @@ def fetch(ctx):
         pass
 
 
+def sync(ctx):
+    if os.environ.get("ADE_ROLE"):  # a lane's git dirs may be unwritable; the records ref is reconciled outside it
+        return
+    # fetch only moves the remote-tracking ref; fold its tip into the local ade-records so the next id is not one the remote holds
+    fetch(ctx)
+    name = ctx.cfg.get("git", {}).get("remote", "origin")
+    tip = git(ctx.root, "rev-parse", "-q", "--verify", f"refs/remotes/{name}/{BRANCH}", check=False).stdout.strip()
+    if tip:
+        from ade.stages import lane  # here, not at the top: keeps the import order push.py uses
+        for old, new in reconcile(ctx, tip).items():
+            lane.rename(ctx, old, new)
+            ctx.renumbered[old] = new
+
+
 _fetched = set()
 _empty = set()  # roots whose branch had nothing to restore, so a missing file asks git once per process
 
@@ -273,6 +308,8 @@ def _restore(ctx, p):
             _drop(p)
             host.write(p, text)
             _drop(p)
+            if not _written_file(ctx).exists():
+                host.write(_written_file(ctx), "")  # this clone holds rows it never wrote: from here on its own rulings are listed
         else:
             _empty.add(ctx.root)
 
@@ -323,6 +360,11 @@ def _append(ctx, f, rtype, fields, prefix):
                 and str(r.get("id", "")).startswith(prefix) and r["id"][len(prefix):].isdigit()]
         row["id"] = f"{prefix}{max(nums, default=0) + 1}"
     row.update(fields)
+    if rtype == "decision" and prefix:
+        mine = written(ctx)
+        if mine is None:  # a clone that predates the list: every ruling it holds now was written here
+            mine = {r["id"] for r in _rows(f) if r["type"] == "decision" and "id" in r}
+        _written_file(ctx).write_text("\n".join(sorted(mine | {row["id"]})) + "\n")
     if rtype == "usage" and os.environ.get("ADE_FLIGHT_ID"):  # the conduct run that made the call
         row["flight"] = os.environ["ADE_FLIGHT_ID"]
     # The branch first: if git refuses, the local file has not moved either, so the two never disagree.
@@ -385,6 +427,11 @@ def merged(ctx, rtype, on=None):
             row.pop("due", None)  # a hand close retires a recurring card for good
         elif rtype == "card" and r.get("status") in ("landed", "closed") and row.get("every"):
             row["due"] = (date.fromisoformat(r["at"][:10]) + timedelta(days=row["every"])).isoformat()
+    if rtype == "decision" and (mine := written(ctx)) is not None:
+        remote = ctx.cfg.get("git", {}).get("remote", "origin")
+        for i, d in out.items():
+            if i not in mine and not d.get("source"):
+                d["_from"] = remote  # reached this clone from the records branch, never written here; by() says so
     for c in out.values():
         # A recurring card rests as landed until its due date (its last landing plus `every` days, or the date a
         # snooze row set), then it is open again; nothing outside ade runs to wake it, the next read does.

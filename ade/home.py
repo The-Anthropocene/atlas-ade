@@ -28,6 +28,7 @@ GROUPS = [
               ("land <card>", "merge a reviewed, tested lane"),
               ("push", "send trunk and records; fast-forward only")]),
     ("Look", [("cockpit", "every open card and its next command"),
+              ("menu", "a read-only numbered menu of the board, rulings and questions"),
               ("status", "the one line above"),
               ("watch <card>", "follow a lane live"),
               ("telemetry", "tokens, cost and week meters"),

@@ -10,6 +10,8 @@ import importlib
 import os
 import pkgutil
 import re
+import shlex
+import signal
 import sys
 
 import ade.verbs
@@ -58,7 +60,12 @@ def main(argv=None, cwd=None):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")  # a console that cannot hold a character gets '?', not a traceback
     cwd = cwd or os.getcwd()
-    argv = sys.argv[1:] if argv is None else argv
+    own = argv is None  # this process's own command line, not a verb conduct or the menu runs in-process
+    for name in ("SIGTERM", "SIGHUP") if own else ():
+        # `ade session stop` and a closed terminal end a verb the way Ctrl-C does, so what it started ends too; nohup's ignore stays.
+        if (sig := getattr(signal, name, None)) and signal.getsignal(sig) == signal.SIG_DFL:
+            signal.signal(sig, signal.default_int_handler)
+    argv = sys.argv[1:] if own else argv
     if not argv:
         from ade import home
         return home.show(cwd)
@@ -71,11 +78,22 @@ def main(argv=None, cwd=None):
     args = p.parse_args(argv)
     try:
         code = found[args.verb].run(args, cwd) or 0
+        if args.verb != "hook":
+            try:
+                if line := records.notice(config.load(cwd)):
+                    print(line, file=sys.stderr)  # once per clone; stderr keeps a machine-read stdout clean
+            except Exception:
+                pass  # not an ade repo, or a bad row: a warn-only notice never ends a verb that succeeded
         sys.stdout.flush()  # a short output is only written here, so a closed pipe must surface inside the try
         return code
     except BrokenPipeError:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # the exit flush must not raise again
         return 141  # the shell's code for a closed pipe
+    except KeyboardInterrupt:
+        if not own:
+            raise  # the whole run stops, not one stage of it
+        print(f"\nstopped; to carry on: ade {shlex.join(argv)}", file=sys.stderr)
+        return 130
     except Refusal as r:
         print(r.render(), file=sys.stderr)
         try:

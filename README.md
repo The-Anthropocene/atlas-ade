@@ -12,7 +12,7 @@ People discover coding agents, become dramatically more productive, start runnin
 - **Agents don't mark their own homework.** Every card gets a review from a separate seat that can send the work back. Opposite-engine review goes further: Codex reviews what Claude Code built, and Claude Code reviews what Codex built.
 - **Rulings.** A decision made once is recorded and put in front of every agent that works on the files it governs.
 - **Facts don't live in chat.** Records, rulings, generated handovers and briefs live in the repository, so a new session starts from what is known instead of re-deriving it.
-- **Hooks on every agent call.** Secrets protected, shells guarded, a briefing before the first edit of a file, and just-in-time graph notes delivered to even your grepiest agent.
+- **Hooks on every agent call.** A guard that catches the common mistakes (use the sandbox for real isolation), a briefing before the first edit of a file, and just-in-time graph notes delivered to even your grepiest agent.
 - **Tool output shrunk.** Long output is kept whole in a local SQLite store; the agent gets its head, tail and errors, with a handle to the rest.
 - **A graph of your code.** Each lane gets a briefing on just the files its card touches, and each change runs only the tests it reaches, so agents stop re-reading the whole repo.
 - **Usage per card.** `ade telemetry` shows what each card cost, per engine, every week.

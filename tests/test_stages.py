@@ -235,6 +235,30 @@ class StagesTest(FixtureCase):
         self.assertIn("danger-full-access", r.exception.cure)
         self.assertFalse(lane_path(ctx, cid).exists())
 
+    def test_only_a_hold_for_the_opposite_engine_is_an_agents_question(self):
+        # Guards the contract: an agent releasing a review hold for the other engine is routine, while an agent answering
+        # any other hold is still told in the handover as answering a question meant for a person.
+        from ade.stages import card, lane, lane_path
+        cid, other = self.card(), self.card("README.md")
+        ctx = config.load(self.repo)
+        ctx.cfg["review"].update(engine="opposite", fallback="hold")
+        c = card(ctx, cid)
+        lane.run(ctx, c)
+        calc = lane_path(ctx, cid) / "app/calc.py"
+        calc.write_text(calc.read_text() + "# lane edit\n")
+        self.run_in(lane_path(ctx, cid), "git", "commit", "-qam", "lane edit")
+        with mock.patch.dict("os.environ"):
+            os.environ.pop("ADE_PROVIDER")  # it forces every role, so no opposite engine would be looked for
+            self.assertEqual(review.run(ctx, c).outcome, "wait")
+        self.assertEqual(self.ade("card", "hold", other, "later")[0], 0)
+        held = {r["card"]: r["id"] for r in self.rows("decision") if r.get("kind") == "question"}
+        with mock.patch.dict("os.environ", {"CLAUDECODE": "1"}):
+            for q in held.values():
+                self.assertEqual(self.ade("decide", "--answer", q, "retry")[0], 0)
+        out = self.ade("hook", "start", stdin=json.dumps({"cwd": str(self.repo), "session_id": "s"}))[1]
+        told = [ln.split(":")[0] for ln in out.replace("\\n", "\n").splitlines() if "a question meant for a person" in ln]
+        self.assertEqual(told, [held[other]], out)
+
     def test_review_patch_lf_applies_to_a_crlf_file(self):
         # Guards a Windows hazard: models write LF diffs, a checkout can hold CRLF files, and the LF patch still applies.
         f = self.repo / "app/calc.py"
@@ -269,7 +293,7 @@ class StagesTest(FixtureCase):
         # Guards the contract: a [tests] command that hits the timeout returns 124 and leaves no process of its tree behind.
         import tempfile
         import time
-        ctx = mock.Mock(cfg={"tests": {"timeout": 1}})
+        ctx = mock.Mock(cfg={"tests": {"timeout": 1}}, root=Path())
         with tempfile.TemporaryDirectory() as d:
             pidfile = Path(d) / "pid"
             code_ = ("import subprocess,sys,time;p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);"

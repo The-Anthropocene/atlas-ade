@@ -175,6 +175,17 @@ def end_tree(proc, job, force):
         pass
 
 
+def stop_tree(proc, job):
+    """ade itself is being stopped mid-call. SIGTERM first, so an engine can end the commands it runs in sessions of their own; then whatever is left."""
+    try:
+        end_tree(proc, job, False)
+        proc.wait(3)
+    except subprocess.TimeoutExpired:
+        pass
+    finally:  # a second Ctrl-C lands here too
+        end_tree(proc, None, True)
+
+
 def substitute(argv, **values):
     """Fill {name} tokens after splitting, so a Windows interpreter path's backslashes and spaces survive."""
     out = []

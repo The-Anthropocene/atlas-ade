@@ -105,7 +105,9 @@ def tree(lane):
 
 
 def cached(ctx, rtype, c, tree, result):
-    return any(r["card"] == c["id"] and r["tree"] == tree and r["result"] == result for r in records.read(ctx, rtype))
+    fake = os.environ.get("ADE_PROVIDER") == "fake"  # the stand-in reviewer reads nothing, so only a rehearsal takes its approval
+    return any(r["card"] == c["id"] and r["tree"] == tree and r["result"] == result and (fake or r.get("engine") != "fake")
+               for r in records.read(ctx, rtype))
 
 
 def touched(ctx, c):

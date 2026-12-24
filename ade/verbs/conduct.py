@@ -85,7 +85,8 @@ def holding(ctx, c):
     lq = [d for d in qs if d.get("rec") == "land"][-1:]  # the newest land question: only 'land' or 'rework: TEXT' passes it
     if lq and not (decisions.form(lq[0]) == "land" or stages.land.rework_note(lq[0]) is not None):
         return lq[0]  # open, or answered anything else (a bare 'rework', 'retry'): the card stays down
-    return qs[-1] if qs and decisions.state(qs[-1]) == "open" else None  # a park filed after a land/rework answer holds; any answer, or the default applying, releases the card
+    opened = [d for d in qs if decisions.state(d) == "open"]  # the newest OPEN one: answering a newer, unrelated question leaves an older hold standing
+    return opened[-1] if opened else None  # a park filed after a land/rework answer holds; its answer, or the default applying, releases the card
 
 
 def waiting(ctx, c):
@@ -102,7 +103,7 @@ def _wake(ctx, c, stop, role):
         return f"{over[0][0]} is over its week share ({over[0][1]} of {over[0][2]:.0%})", eve
     lp = stages.lane_path(ctx, c["id"])
     prompt = (f"You are the ADE {role}, woken by the conductor because card {c['id']} ({c['title']}) stopped at "
-              f"{stop['stage']}: {stop['note']}\nThe next command it printed: {stop['next']}\n"
+              f"{stop['stage']}: {stop['note']}\nWhat it printed for next: {stop['next']}\n"
               f"Do what that stop needs, in {lp if lp.is_dir() else ctx.root}, then end; the conductor reruns the loop. "
               f"Only edits inside the card's paths ({', '.join(c.get('paths') or [])}) are committed for the rerun, and an "
               f"edit anywhere else stops the landing; if the fix needs a file outside them, record `ade decide --ask` "
@@ -432,7 +433,13 @@ def _round(ctx, args, tried, done):
     global _THEIRS
     _THEIRS = args.theirs or not args.cards  # a board pick names the card meant; only a typed id can be stale
     if args.lanes > 1 and not capped(ctx):
-        return lanes(ctx, args.cards, args.lanes, tried)
+        try:
+            return lanes(ctx, args.cards, args.lanes, tried)
+        except KeyboardInterrupt:  # only this front stops: each lane is its own session
+            for name, s in session._latest(ctx).items():
+                if name.startswith("lane-") and wait.alive(s["pid"], s.get("started")):
+                    print(f"\nstill flying: {name}; `ade session stop {name}` ends it", end="")
+            raise
     rt = route.load()
     while True:
         # With no cards named, the board is read again after every card, so one added mid-run (by a person or a woken

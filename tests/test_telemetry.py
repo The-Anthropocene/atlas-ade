@@ -56,6 +56,18 @@ class TelemetryTest(FixtureCase):
         self.assertEqual((f["tokens_in"], f["cache_read"], f["tokens_out"], f["week_used"]), (400, 100, 20, 0.125))
         self.assertNotIn("cost", f)  # codex reports no cost; none is recorded rather than a made-up 0
         self.assertEqual(telemetry.parse("APPROVE\nplain text\n"), ("APPROVE\nplain text\n", {}))
+        # Guards: the model that answered is read from main-thread events against init's model, and a declined call has no answer.
+        stream = lambda *ev: telemetry.parse("\n".join(map(json.dumps, [{"type": "system", "subtype": "init", "model": "a[1m]"}, *ev])))
+        said = lambda model, parent=None: {"type": "assistant", "parent_tool_use_id": parent, "message": {"model": model}}
+        done = {"type": "result", "result": "text"}
+        self.assertNotIn("switched", stream(said("a"), said("b", "helper"), said("<synthetic>"), done)[1])
+        f = stream({"type": "system", "subtype": "model_refusal_fallback", "original_model": "a", "fallback_model": "b"}, said("b"), done)[1]
+        self.assertEqual((f["asked_model"], f["served_model"], f["switched"]), ("a[1m]", "b", "model_refusal_fallback"))
+        no = {"type": "system", "subtype": "model_refusal_no_fallback", "original_model": "a"}
+        for events in ((no, said("<synthetic>"), done), (said("a"), {**done, "stop_reason": "refusal"})):
+            text, f = stream(*events)
+            self.assertEqual((text, "declined" in f), ("", True))
+        self.assertNotIn("declined", stream(no, said("a"), done)[1])
 
     def test_a_real_provider_call_writes_its_usage_row(self):
         # Guards the usage-row contract: every engine call, passed or failed, leaves one row and its lane-log section.

@@ -63,6 +63,16 @@ def vt_on():
         return False
 
 
+def gone(root):
+    """Deleted, moved, or emptied: Windows keeps the bare folder of a deleted project while the cockpit window sits in it."""
+    try:
+        return next(root.iterdir(), None) is None
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False  # unreadable is not gone
+
+
 def follow(ctx, every):
     # one key only (d), which hands off to `ade decide --desk`; the cockpit itself never writes a record
     pidfile = ctx.root / ".ade" / "cockpit.pid"  # lets a starting loop see that a cockpit terminal is already open
@@ -85,15 +95,19 @@ def follow(ctx, every):
                 print("\033[H\033[2J", end="")
             else:
                 os.system("cls")
-            if not ctx.root.exists():
+            if gone(ctx.root):
                 print("project folder gone; cockpit closes")
-                return 0
-            show(ctx)
-            qs = decisions.queue(ctx) + decisions.waiting(ctx) if sys.stdin.isatty() else []
-            if qs:
-                print(f"{len(qs)} to decide: press d")
-            if key(every) == "d" and qs:
-                decide.desk(ctx)
+                return display.GONE
+            try:
+                show(ctx)
+                qs = decisions.queue(ctx) + decisions.waiting(ctx) if sys.stdin.isatty() else []
+                if qs:
+                    print(f"{len(qs)} to decide: press d")
+                if key(every) == "d" and qs:
+                    decide.desk(ctx)
+            except Exception:
+                if not gone(ctx.root):
+                    raise  # the folder going mid-redraw is no error; the next turn says it
     except KeyboardInterrupt:
         return 0
     finally:

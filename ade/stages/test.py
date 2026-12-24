@@ -3,6 +3,7 @@
 # cmd: -
 # reads: .ade/records.jsonl, lane worktree, graph
 # writes: .ade/records.jsonl (test, test_red: card, test, touched)
+import functools
 import hashlib
 import json
 import os
@@ -15,7 +16,7 @@ import tomllib
 from pathlib import Path
 
 from ade import config, graph, host, parts, push, q, records
-from ade.gitx import git, msg
+from ade.gitx import git
 from ade.refuse import refuse
 from ade.stages import build, lane
 from ade.stages import Result, cached, lane_path, main, touched, tree
@@ -107,12 +108,53 @@ def commands(cfg, g, chosen):
     return runs  # {paths}, {base} and {tip} stay as tokens; host.substitute fills them from values()
 
 
-def import_env(cwd):
+# Poetry and Pipenv keep a project's environment outside it, under a name made from its path, so in a lane they would start an empty
+# one. Asked in the main checkout, each prints where the real one is.
+KEEPERS = {"poetry.lock": ("poetry", "env", "info", "-p"), "Pipfile.lock": ("pipenv", "--venv")}
+
+
+@functools.cache
+def _ask(root, cmd):
+    return subprocess.run(host.which(cmd), cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=True).stdout.strip()
+
+
+def _kept(ctx, cwd):
+    """The environment one of KEEPERS has for the main checkout, or "". Not for a tree whose lock file differs (one that git ignores
+    may be missing): that card changes what is installed, so it needs an environment of its own."""
+    for lock, cmd in KEEPERS.items():
+        if (ctx.root / lock).is_file() and not (cwd / ".venv").exists() and (
+                not (cwd / lock).is_file() or (cwd / lock).read_bytes() == (ctx.root / lock).read_bytes()):
+            try:
+                return _ask(ctx.root, cmd)
+            except (OSError, subprocess.SubprocessError):  # no such program here, or no environment yet
+                pass
+    return ""
+
+
+def _installed(ctx, cwd, env):
+    """The tree's copy of each folder of this repo that a shared .venv, or env (the active or kept one), puts on Python's path: its
+    editable installs (a uv workspace's packages, a backend/ of its own) name the main checkout, or the last lane that ran uv. Not a
+    folder with compiled modules in place, which a worktree lacks."""
+    main, links = ctx.root, [cwd / n for n in ctx.cfg.get("lanes", {}).get("share", []) if host.is_link(cwd / n)]
+    tree = rf"(?:{re.escape(str(cwd.parent))}[\\/][^\\/'\"\n]+|{re.escape(str(main))})[\\/]([^'\"\n]+)"
+    for venv in (*links, *([Path(env)] if env else [])):
+        for site in (*venv.glob("lib/python*/site-packages"), venv / "Lib" / "site-packages"):
+            for f in (*site.glob("*.pth"), *site.glob("__editable__*.py")):  # the second kind is setuptools', and names the package itself
+                for rel in re.findall(tree, host.read(f, errors="replace")):
+                    at = main / rel if f.suffix == ".pth" else (main / rel).parent
+                    if not any(at.glob("*/*.so")) and not any(at.glob("*/*.pyd")):
+                        yield cwd / at.relative_to(main)
+
+
+def import_env(ctx, cwd):
     """The environment for a test command in cwd: PYTHONPATH led by the tree's own src/ (when it exists) and root, then
-    any PYTHONPATH already set, so a shared .venv's editable install of the main checkout never shadows the lane's code."""
-    cwd = Path(cwd)
-    roots = [str(p) for p in (cwd / "src", cwd) if p == cwd or p.is_dir()]
-    env = dict(os.environ)
+    _installed, then any PYTHONPATH already set, so a shared .venv's editable install of the main checkout never shadows the lane's code;
+    and VIRTUAL_ENV, by which `poetry run` and `pipenv run` use the _kept environment, unless one is active."""
+    cwd, env = Path(cwd), dict(os.environ)
+    if not env.get("VIRTUAL_ENV") and (kept := _kept(ctx, cwd)):
+        env["VIRTUAL_ENV"] = kept
+    active = env.get("VIRTUAL_ENV") or env.get("CONDA_PREFIX")
+    roots = [str(p) for p in dict.fromkeys((cwd / "src", cwd, *_installed(ctx, cwd, active))) if p == cwd or p.is_dir()]
     env["PYTHONPATH"] = os.pathsep.join(roots + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
     return env
 
@@ -126,7 +168,7 @@ def _run(ctx, argv, cwd):
         argv = [str(Path(cwd) / argv[0]), *argv[1:]]
     try:
         proc = subprocess.Popen(host.which(argv), cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                env=import_env(cwd), **group)
+                                env=import_env(ctx, cwd), **group)
     except OSError as e:
         # A test command that cannot start is a red run that names it, not a traceback.
         return 127, f"{shlex.join(argv)} could not start: {e}\n"
@@ -142,6 +184,9 @@ def _run(ctx, argv, cwd):
             so = se = b""
         got = [x.decode(errors="replace") for x in (so, se)]
         return 124, "".join(got) + f"\nthe run passed the tests timeout of {limit} seconds: {shlex.join(argv)}\n"
+    except BaseException:  # ade is being stopped: the tests stop with it
+        host.stop_tree(proc, job)
+        raise
     if job:
         host.end_tree(proc, job, False)  # a clean exit still closes the job
     return proc.returncode, (so + se).decode("utf-8", errors="replace")  # bytes that are not UTF-8 become U+FFFD
@@ -314,17 +359,10 @@ def run(ctx, c):
         return Result("advance", "tests cached for this tree")
     g, graph_on = graph.build(lp, ctx.cfg), "graph" not in parts.off(ctx.cfg)
     if graph_on and graph_stale(ctx, lp, c["paths"]):
-        # The driver owns the graph: render it in the lane and commit it; the tree changed, so the cache above no longer applies.
-        try:
-            written = build.regenerate(ctx, lp, paths=c["paths"])
-        except (OSError, subprocess.SubprocessError) as e:
-            return Result("needs-judgement", f"{ctx.cfg['graph']['out']} is stale in the lane and regenerating it failed: {str(e)[:80]}",
-                          f"cd {lp} && ade graph, fix what it names, commit; then `ade loop {c['id']}`")
-        git(lp, "add", "--", *written)
-        if git(lp, "diff", "--cached", "--quiet", check=False).returncode:
-            stop = build.commit(ctx, c, lp, msg(ctx, f"{c['id']}: regenerate graph"))
-            if stop:
-                return stop
+        # The driver owns the graph: it is rendered and committed here; the tree changed, so the cache above no longer applies.
+        stop = build.settle(ctx, c, lp)
+        if stop:
+            return stop
         t, g = tree(lp), graph.build(lp, ctx.cfg)
     # With the graph part off, nothing checks or selects from the graph file: the whole suite runs.
     paths = touched(ctx, c)
@@ -345,12 +383,14 @@ def run(ctx, c):
     timing = re.compile(ctx.cfg["tests"]["timing"], re.I)
     flaky = []
     total = "whole suite, the command takes no file list" if nolist else "whole suite" if chosen is None else f"{len(chosen)} selected"
-    missing, outside, failed, names, carried, retried, tail, walls, results, nothing = None, False, None, "", [], [], "", {}, {}, []
+    missing, outside, failed, names, carried, retried, tail, walls, results, nothing, hung = None, False, None, "", [], [], "", {}, {}, [], ""
     vals = values(ctx, lp)
     for template in commands(ctx.cfg, g, chosen):
         argv = host.substitute(template, **vals)
         began = time.monotonic()
         code, out = _run(ctx, argv, lp)
+        if code == 124:
+            hung = f"; it did not end within [tests] timeout ({ctx.cfg['tests']['timeout']} s): if it waits for edits or input, set [tests] command to one that runs once"
         if code and code not in (124, 127):  # 124 is the tests timeout: a hang costs one, not two
             was, shaped = failed_names(argv, out), bool(timing.search(out))
             retried.append(shlex.join(argv))  # one identical rerun in the lane, never more
@@ -394,15 +434,15 @@ def run(ctx, c):
                       f"(its file), update it in {lp}, commit, then `ade loop {c['id']}`; or the card is wrong: "
                       f"`ade card close {c['id']} --why TEXT`")
     if failed:
-        return Result("needs-judgement", f"failed: {names} (of {total})",
-                      f"see `ade card show {c['id']}`, fix in {lp}, commit, then `ade loop {c['id']}`")
+        return Result("needs-judgement", f"failed: {names} (of {total}){hung}",
+                      f"see `ade card show {c['id']}`, fix {'[tests] in ade.toml or the lane, ' if hung else 'in '}{lp}, commit, then `ade loop {c['id']}`")
     if flaky:
         return Result("needs-judgement", f"failed then passed unchanged on an identical rerun (flaky): {'; '.join(flaky)}",
                       f"rerun `ade loop {c['id']}`, or card the flaky test (`ade card add`)")
     if carried and len(carried) == len(results):  # every command that ran was red on main too: nothing ran green
         return Result("advance", f"nothing ran green: {label}; {len(carried)} red on main too, carried to the residuals card "
-                                 "(check the [tests] command with `ade config tests`)")
+                                 f"(check the [tests] command with `ade config tests`){hung}")
     if nothing and len(nothing) == len(results):
-        return Result("advance", f"no tests found by {', '.join(nothing)}")
+        return Result("advance", f"no tests found by {', '.join(nothing)}{hung}")
     extra = f"; {len(carried)} red on main too, carried to the residuals card" if carried else ""
     return Result("advance", f"passed: {label}{extra}")

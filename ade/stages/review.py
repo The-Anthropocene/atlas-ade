@@ -2,7 +2,7 @@
 # what: review stage: none for prose, else one light review; the prompt names files outside the card's paths for the reviewer to judge; the reviewer approves, edits the lane (committed), or returns a patch the driver applies once
 # cmd: -
 # reads: .ade/records.jsonl, roles/reviewer.voice.md (or the card's profile voice), lane diff, .ade/review-parent.json, CHARTER.md, ARCHITECTURE.md
-# writes: .ade/records.jsonl (review, review_verdict), .ade/reviews/<card>-<tree12>.patch (a stopped patch, whole), lane commit (review patch), .ade/review-parent.json
+# writes: .ade/records.jsonl (review, review_verdict), .ade/reviews/<card>-<tree12>.patch (a stopped patch, whole), lane commit (review patch), .ade/review-parent.json, the remote's ade-records and ade/<card> (a hold)
 import hashlib
 import json
 import os
@@ -14,7 +14,7 @@ import uuid
 from pathlib import Path
 from typing import NamedTuple, Optional
 
-from ade import host, parts, providers, records
+from ade import host, parts, providers, push, records
 from ade.config import matches
 from ade.gitx import git, msg
 from ade.refuse import Refusal
@@ -135,7 +135,11 @@ def strays(ctx, c, names):
     return [p for p in names if p in bad or not (p in prot or matches(p, c["paths"]) or p == ctx.cfg["graph"]["out"])]
 
 
-CONTRACT = ("Approve when the done line is met and the change is fit for its purpose. Refuse only for a real defect or "
+CONTRACT = ("Your job is to say whether the work is minimal, appropriate, answers the card and is robust. It is not to add "
+            "validation or safeguards, to dig until something turns up, or to hunt for ways around a check the card does "
+            "not ask about: this is the project's own code, reviewed against its card. An approve with "
+            "nothing to add is a good review, not a weak one. "
+            "Approve when the done line is met and the change is fit for its purpose. Refuse only for a real defect or "
             "oversight. A missing test, pin, extra check or polish is advice, never a reason to refuse; a needless new "
             "test, pin or check is itself a finding; a removal that keeps the card's outcome is a win, not a weakening. "
             "Your own edits follow the same rule: fix what is wrong, and never add a check, branch or pattern for an unlikely "
@@ -147,6 +151,7 @@ class Pick(NamedTuple):
     name: Optional[str] = None
     why: Optional[str] = None  # the fallback reason, if any
     no_opposite: bool = False  # the builder engine has no opposite, so the reason is printed
+    builder: Optional[str] = None  # the builder engine, stored with a hold so another seat can use it
 
 
 def dropped(lp):
@@ -164,23 +169,32 @@ def dropped(lp):
 
 
 def pick(ctx, c):
-    """Pick(provider name or None, fallback reason or None, no_opposite flag). With [review] engine = "opposite", the roster's other engine
-    (claude <-> codex) than the card's latest build usage row; the same engine, with the reason, when that one is
-    not on PATH or has no reviewer model. ADE_PROVIDER forces every role, so it ends the choice."""
+    """Pick(provider name or None, fallback reason or None, no_opposite flag). With [review] engine = "opposite", the first engine other than the card's
+    latest build usage row that is on PATH and has a reviewer model (claude <-> codex first, then [providers] order);
+    the same engine, with the reason, when none is. ADE_PROVIDER forces every role, so it ends the choice."""
     if ctx.cfg["review"].get("engine", "same") != "opposite" or os.environ.get("ADE_PROVIDER"):
         return Pick()
     built = [u["provider"] for u in records.read(ctx, "usage") if u.get("card") == c["id"] and u.get("stage") == "build"]
-    other = {"claude": "codex", "codex": "claude"}.get(built[-1]) if built else None
-    if built and not other:
-        return Pick(None, f"no opposite for {built[-1]}, using {providers.engine(ctx, 'reviewer', card=c)}", True)
-    if not other:
-        return Pick(None, f"no claude or codex build row for {c['id']}")
-    cmd = ctx.cfg["providers"].get(other, {}).get("cmd") or [""]
-    if not providers.role_cfg(ctx, "reviewer", c)["models"].get(other):
-        return Pick(None, f"{other} has no reviewer model")
-    if not shutil.which(cmd[0]):
-        return Pick(None, f"{other} is not on PATH")
-    return Pick(other)
+    if not built:
+        # Usage rows are machine-only; a hold's decision row carries the builder engine to the seat that retries.
+        built = [d["builder"] for d in records.read(ctx, "decision") if d.get("card") == c["id"] and d.get("builder")]
+    if not built and ctx.cfg["review"].get("fallback", "same") == "hold":
+        return Pick(None, f"no opposite for {c['id']} (builder engine unknown: no build row here, none stored with a hold), using "
+                          f"{providers.engine(ctx, 'reviewer', card=c)}", True)
+    if not built:
+        return Pick(None, f"no build row for {c['id']}")
+    pair = {"claude": "codex", "codex": "claude"}.get(built[-1])
+    models, seen = providers.role_cfg(ctx, "reviewer", c)["models"], []
+    for other in [pair] * bool(pair) + [n for n in ctx.cfg["providers"] if n not in (built[-1], pair)]:
+        cmd = ctx.cfg["providers"].get(other, {}).get("cmd") or [""]
+        if not models.get(other):
+            seen.append(f"{other} has no reviewer model")
+        elif not shutil.which(cmd[0]):
+            seen.append(f"{other} is not on PATH")
+        else:
+            return Pick(other)
+    why = f"no opposite for {built[-1]} ({'; '.join(seen) or 'no other engine'}), using {providers.engine(ctx, 'reviewer', card=c)}"
+    return Pick(None, why, True, built[-1])
 
 
 def _call(ctx, c, prompt, lp, name=None):
@@ -254,11 +268,12 @@ def summarised(lp, base, diff, limit=BIG_DIFF):
 
 
 def record(ctx, c, full):
-    """The full review row stays local; the trimmed verdict row (no text, no patch) is the durable one."""
+    """The full review row stays local; the trimmed verdict row (no text, no patch) is the durable one. With no engine
+    called it says skipped and carries the policy, so it never counts as an engine's approval."""
     records.append(ctx, "review", full)
     eng = full["engine"]
     records.append(ctx, "review_verdict", {
-        "card": full["card"], "verdict": full["result"], "engine": eng,
+        "card": full["card"], **({"verdict": full["result"]} if eng else {"verdict": "skipped", "policy": full["policy"]}), "engine": eng,
         "model": providers.role_cfg(ctx, "reviewer", c)["models"].get(eng),
         "effort": providers.effort_level(ctx, "reviewer", eng, c), "edited": "yes" if full.get("edits") or (full["result"] == "approve" and "patch" in full) else "no",
         **({"fallback": full["fallback"]} if full.get("fallback") else {})})
@@ -279,24 +294,56 @@ def _new(before, lp):
     return [p for p, v in _entries(lp).items() if before.get(p) != v]
 
 
+def _push_records(ctx):
+    """Push ade-records as land does, never trunk: a remote that moved is merged in, never forced. Returns "" or what was not pushed."""
+    remote = ctx.cfg["git"]["remote"]
+    try:
+        with host.lock(ctx.state / "land.lock", "a landing is in progress; waiting for it to finish"):
+            sent = push.push(ctx, trunk=False)
+    except Refusal as r:
+        # push.rejected names the refused refs itself (a checkpoint tag can be one, with the records sent).
+        return f"; not pushed: {r.cause}" if r.code == "push.rejected" else f"; {records.BRANCH} was not pushed to {remote}: {r.cause}"
+    return f"; {records.BRANCH} was not pushed: there is no remote {remote}" if sent is None else ""
+
+
 def run(ctx, c):
     lp = lane_path(ctx, c["id"])
     t = tree(lp)
     if cached(ctx, "review", c, t, "approve"):
         return Result("advance", "review cached for this tree")
-    pol = policy(ctx, touched(ctx, c))
-    name, why, no_opp = pick(ctx, c)
+    # Whether an engine is called is settled before one is picked, so a review that calls none is never held for one.
+    # The local row still approves the tree, so land accepts it; the durable row says skipped.
+    pol = "off" if "review" in parts.off(ctx.cfg) else policy(ctx, touched(ctx, c))
+    if pol in ("off", "none"):
+        record(ctx, c, {"card": c["id"], "policy": pol, "engine": None, "tree": t, "result": "approve",
+                        "text": "skipped: review is off" if pol == "off" else ""})
+        return Result("advance", "review is off: skipped" if pol == "off" else "prose only: no review")
+    if ctx.cfg["review"].get("fallback", "same") == "hold" and ctx.cfg["review"].get("engine", "same") != "opposite":
+        print('review: fallback = "hold" applies only with engine = "opposite"; this card gets a same-engine review')
+    name, why, no_opp, built = pick(ctx, c)
+    if no_opp and ctx.cfg["review"].get("fallback", "same") == "hold":
+        # [review] fallback = "hold": no review on the same engine; push the lane (never forced) and hold the card for a seat that has the other engine.
+        from ade.stages import branch
+        from ade.verbs.card import _hold
+        # Records go up first: that settles the card's id (another machine may have minted it too) before a branch and a hold carry it.
+        _push_records(ctx)
+        old, c = c["id"], {**c, "id": ctx.renumbered.get(c["id"], c["id"])}
+        remote, head = ctx.cfg["git"]["remote"], branch(c["id"])
+        sent = git(ctx.root, "push", "-q", remote, f"{head}:refs/heads/{head}", check=False)
+        need = why.split(" (", 1)[1].rsplit("), using", 1)[0]
+        _hold(ctx, c, f"needs opposite review ({need}); fly it on a seat with the other engine"
+              + ("" if not sent.returncode else f"; {head} was not pushed to {remote}: {sent.stderr.strip()}"), builder=built,
+              agent=True)  # it waits only for a seat with the other engine, which that seat's agent supplies
+        # The hold question is a record: push the records again, so a second seat sees the card held.
+        note = _push_records(ctx)
+        now = ctx.renumbered.get(c["id"], c["id"])
+        note += f"; {head} was not pushed to {remote}: {sent.stderr.strip()}" if sent.returncode else ""
+        note += f"; {old} is now {now}: another machine had pushed its own {old} first" if now != old else ""
+        return Result("wait", f"held: needs opposite review ({need}){note}", f"`ade loop {c['id']}` on a machine that has another engine")
     if no_opp:
         print(f"opposite review: {why}")
     row = {"card": c["id"], "policy": pol, "engine": providers.engine(ctx, "reviewer", name, c),
            **({"fallback": why} if why else {})}
-    if "review" in parts.off(ctx.cfg):
-        # The review part is off: a skipped review is recorded as one, so land accepts the tree without a reviewer.
-        record(ctx, c, {**row, "policy": "off", "tree": t, "result": "approve", "text": "skipped: review is off"})
-        return Result("advance", "review is off: skipped")
-    if pol == "none":
-        record(ctx, c, {**row, "tree": t, "result": "approve", "text": ""})
-        return Result("advance", "prose only: no review")
     diff = git(lp, "diff", f"{main(ctx)}...HEAD")
     files = git(lp, "diff", "--name-only", "--no-renames", f"{main(ctx)}...HEAD").split("\n")
     diff = summarised(lp, main(ctx), diff, big(ctx, c, name))

@@ -108,7 +108,7 @@ def chosen(toml, kept=()):
     for kind, rule in kept:
         mine["permissions"][kind][rule] = "kept from .claude/settings.json"
     body = walk(mine, tomllib.loads(host.read(TEMPLATE)), [])
-    return HEADER + "\n" + "\n".join(body).rstrip() + "\n"
+    return (HEADER + "\n" + "\n".join(body)).rstrip() + "\n"
 
 
 def welcome():

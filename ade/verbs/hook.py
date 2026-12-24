@@ -2,7 +2,7 @@
 # what: Claude Code hook entry: brief (first-edit briefing, protected paths), bash (the guard), read (secret Read/Grep under tracked: secret_ok), grep (graph notes after a search or a shell call: the files it found or changed), turn-end (holds), start (handover)
 # cmd: ade hook brief|bash|read|grep|turn-end|start  (stdin: the hook event's JSON, Claude's or agy's camelCase)
 # reads: stdin, graph.json, .ade/records.jsonl, .ade/seen/, .ade/kit.json
-# writes: .ade/seen/<session>.txt, <session>.grep.txt and <session>.shell.json, .ade/grep-notes.jsonl, .ade/records.jsonl (hold)
+# writes: .ade/seen/<session>.txt, <session>.grep.txt and <session>.shell.json, .ade/records.jsonl (hold)
 import json
 import os
 import re
@@ -97,7 +97,7 @@ def briefing(ctx, rel, g=None):
              f"tests: {', '.join(tests[:6]) or f'none; {fallback}'}"]
     # Feeding the graph is told here and checked at land (ARCHITECTURE.md 4.3); editing is never blocked for it.
     need, noted = ctx.cfg["graph"]["require"], ctx.cfg["graph"].get("note", [])
-    if f and not f.get("test") and not config.matches(rel, ctx.cfg["graph"]["untested_ok"]):
+    if f and not config.matches(rel, ctx.cfg["graph"]["tests"] + ctx.cfg["graph"]["untested_ok"]):
         if not tests and "tests" in need:
             lines.append("no test reaches this file; land will ask for one that imports it")
         elif not tests and "tests" in noted:
@@ -354,23 +354,6 @@ def _text(resp):
     return "\n".join(out + list(resp.get("filenames") or []))
 
 
-def _rows(log):
-    out = []
-    try:
-        with open(log, "rb") as fh:  # only the last 256 KB, so the cost is bounded whatever the log's size
-            size = fh.seek(0, 2)
-            fh.seek(max(0, size - 262144))
-            lines = fh.read().decode("utf-8", errors="replace").splitlines()[1 if size > 262144 else 0:]
-    except OSError:
-        lines = []  # the first partial line is dropped above
-    for raw in lines:
-        try:
-            out.append(json.loads(raw))
-        except ValueError:
-            pass
-    return [r for r in out if isinstance(r, dict)]
-
-
 def _shell(ctx, data, cwd, top):
     # After a shell call: ask git which working-tree files changed since this session's last snapshot (the command is
     # never read) and give each one not yet seen the edit hook's brief. Silent on any error; never blocks.
@@ -403,28 +386,11 @@ def _shell(ctx, data, cwd, top):
 
 def _grep(ctx, data, cwd, top):
     # Context only: the search ran as typed and its output is untouched; this adds a note after it or says nothing.
-    tool, ti, session = data.get("tool_name"), data.get("tool_input") or {}, data.get("session_id", "none")
+    tool, session = data.get("tool_name"), data.get("session_id", "none")
     tool = {"grep": "Grep", "read": "Read", "read_file": "Read"}.get(str(tool).lower(), tool)  # Grok's names, any case
-    log, seen = ctx.state / "grep-notes.jsonl", ctx.state / "seen" / f"{session}.grep.txt"
+    seen = ctx.state / "seen" / f"{session}.grep.txt"
     shown = host.read(seen).splitlines() if seen.is_file() else []
     command = _command(data)
-    # What the session opened: the Read tool's file, or the file words of a Bash reader (never a pattern or flag).
-    opened = [ti.get("file_path") or ti.get("target_file") or ""] if tool == "Read" else []
-    for seg in guard.segments(command):
-        if seg and guard._name(seg[0]) in set(ctx.cfg["guards"]["readers"]) - SEARCHERS:
-            opened += [a for a in seg[1:] if not a.startswith("-")]
-    if opened:
-        # Counts against a note shown in the same lane (worktree top), by this session or another (the reviewer).
-        lane = set()
-        for r in _rows(log):
-            if (r.get("top") or r.get("cwd")) == str(top) and isinstance(r.get("shown"), list):
-                t = r.get("tests") or []
-                lane |= set(r["shown"]) | set(sum(t.values(), []) if isinstance(t, dict) else t)
-        for target in opened:
-            rel = Path(os.path.relpath(Path(cwd, target).resolve(), top)).as_posix()
-            if rel in lane:
-                with host.opentext(log, "a") as fh:
-                    fh.write(json.dumps({"at": int(time.time()), "session": session, "top": str(top), "read": rel}) + "\n")
     if tool == "Read":
         return
     if tool != "Grep" and (tool == "Bash" or command is not None) and not searched(command or ""):
@@ -443,9 +409,6 @@ def _grep(ctx, data, cwd, top):
     seen.parent.mkdir(parents=True, exist_ok=True)
     with host.opentext(seen, "a") as fh:
         fh.write("".join(p + "\n" for p in fresh[:cap]))
-    with host.opentext(log, "a") as fh:
-        fh.write(json.dumps({"at": int(time.time()), "session": session, "top": str(top), "shown": fresh[:cap],
-                             "tests": {p: graph.tests_of(g, p)[:2] for p in fresh[:cap]}}) + "\n")
     _say("PostToolUse", additionalContext="ade graph notes (context, not a ruling):\n"
          + "\n".join(lines)[: int(ctx.cfg["budgets"]["brief_tokens"] * handover.CHARS_PER_TOKEN)])
 

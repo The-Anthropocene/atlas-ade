@@ -164,6 +164,21 @@ def own_new(root, globs):
     return [n for n in git(root, "ls-files", "-o", "--exclude-standard").splitlines() if matches(n, list(globs))]
 
 
+def _collected(root, cfg):
+    """Whether the project's own `pytest` run would collect a Python file: inside its testpaths and named as its python_files say.
+    Named on the command line pytest runs the rest too: a helper that will not import alone, a suite that needs a database."""
+    if not re.search(r"\b(pytest|tox)\b", cfg["tests"]["command"]):
+        return lambda n: True
+    text = "\n".join(host.read(root / f, errors="replace") for f in ("pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg") if (root / f).is_file())
+
+    def listed(key):
+        m = re.search(rf"(?m)^\s*{key}\s*=(.*(?:\n[ \t]+.*)*)", text)
+        return re.findall(r"[\w./*?-]+", m[1]) if m else []
+    names, under = listed("python_files") or ["test_*.py", "*_test.py"], [r.strip("./") for r in listed("testpaths")]
+    return lambda n: (any(matches(f"/{n}", [f"*/{g}"]) if "/" in g else matches(n.rsplit("/", 1)[-1], [g]) for g in names)
+                      and (not all(under) or not under or matches(n, [g for r in under for g in (r, f"{r}/*")])))
+
+
 def build(root, cfg, untracked=True, also=()):
     # untracked=False lists tracked files only (init, in the person's checkout, must not commit their WIP);
     # `also` names files init itself writes, which stay listed.
@@ -182,7 +197,7 @@ def build(root, cfg, untracked=True, also=()):
     code = {n: (t, lg) for n, t, lg in found if lg and t is not None}
     code.update({n: (None, old["files"][n]["lang"]) for n in unreadable if n in old.get("files", {})})
     states = {lg: r.prepare(root, [n for n, (t, x) in code.items() if x == lg and t is not None]) for lg, r in readers.items()}
-    files, data = {}, {}
+    files, data, collected = {}, {}, _collected(root, cfg)
     for name, (text, lg) in code.items():
         if text is None:
             files[name] = old["files"][name]
@@ -191,10 +206,13 @@ def build(root, cfg, untracked=True, also=()):
         got = readers[lg].imports(name, text, states[lg])
         data[name] = sorted(x for x in got if x not in code)  # a data file a reader saw required, e.g. x.json
         files[name] = {"header": header(text), "imports": sorted(got & code.keys()),
-                       "test": matches(name, cfg["graph"]["tests"]), "lang": lg}
+                       "test": matches(name, cfg["graph"]["tests"]) and (lg != "py" or collected(name)), "lang": lg}
         if lacks(text):
             files[name]["lacks"] = lacks(text)
-    callers = {n: sorted(m for m, f in files.items() if n in f["imports"]) for n in files}
+    callers = {n: [] for n in files}
+    for m, f in sorted(files.items()):
+        for n in callers.keys() & f["imports"]:  # an unreadable file's kept row can name one that is gone
+            callers[n].append(m)
     # A data or config file no import reaches is still read by the code whose header names it (reads or writes):
     # those files are its callers, so two cards meeting only there are kept apart and its readers' tests run.
     names = {n for n in tracked
@@ -233,6 +251,11 @@ def build(root, cfg, untracked=True, also=()):
                     reach.setdefault(n, set()).add(t)
     # A Python test's string literal that is exactly a tracked file or folder (a subprocess argv, a fixture path)
     # reaches it the same way; other readers are untouched.
+    listed, below = set(tracked), {}  # folder -> every file at any depth under it
+    for n in tracked:
+        for i, c in enumerate(n):
+            if c == "/":
+                below.setdefault(n[:i], []).append(n)
     for t in (n for n, f in files.items() if f["test"] and f["lang"] == "py"):
         try:
             strs = [x.value for x in ast.walk(ast.parse(code[t][0])) if isinstance(x, ast.Constant)
@@ -241,11 +264,18 @@ def build(root, cfg, untracked=True, also=()):
             slashed = {v.rstrip("/") for v in strs if "/" in v}  # only a literal that held a '/' names a folder
         except (SyntaxError, ValueError, TypeError, MemoryError, RecursionError):
             continue
-        for n in tracked:
-            parts = n.split("/")
-            if n != cfg["graph"]["out"] and n != t and (
-                    n in lits or slashed & {"/".join(parts[:i]) for i in range(1, len(parts))}):
-                reach.setdefault(n, set()).add(t)
+        for n in (lits & listed).union(*(below.get(v, ()) for v in slashed)) - {cfg["graph"]["out"], t}:
+            reach.setdefault(n, set()).add(t)
+    # A folder named as a whole entry of a code file's reads header (words inside prose do not count) hands that
+    # file's tests to everything under it, for test selection only, as above.
+    so_far = {"files": files, "callers": callers, "seeds": reach}
+    readers_of = [(n, e.rstrip("/") + "/") for n, f in files.items() if not f["test"]
+                  for e in paths(f["header"] or {}, "reads")]
+    # Every reader's tests are taken before any is added, so the order of files cannot change the result.
+    for under, tests in [(under, tests_of(so_far, n)) for n, under in readers_of]:
+        for u in tracked:
+            if tests and u != cfg["graph"]["out"] and u.startswith(under):
+                reach.setdefault(u, set()).update(t for t in tests if t != u)
     docs = _docs({n: t for n, t, lg in found if not lg and t is not None and not matches(n, cfg["graph"]["history"])}, files)
     for tok, mds in old.get("docs", {}).items():
         if tok in files and set(mds) & set(unreadable):
@@ -289,8 +319,8 @@ def _climb(g, n):
 
 
 def tests_of(g, n):
-    """The tests that reach file n: its seeds, the tests that import it, and for a non-code file those of each
-    caller, each caller itself counting when it is a test."""
+    """The tests that reach file n: its seeds, the tests that import it, and for a non-code file those that import
+    or are seeded on each caller, each caller itself counting when it is a test."""
     seeds = g.get("seeds", {})
 
     def base(x):
@@ -300,7 +330,7 @@ def tests_of(g, n):
     else:
         out = set()
         for r in g["callers"].get(n, []):
-            out |= base(r) | ({r} if g["files"][r]["test"] else set())
+            out |= base(r) | set(seeds.get(r, ())) | ({r} if g["files"][r]["test"] else set())
     return sorted(out | set(seeds.get(n, ())))
 
 

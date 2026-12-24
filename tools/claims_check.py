@@ -1,7 +1,7 @@
 # id: tools.claims_check
-# what: warn about each public surface that does not state a claim of site/data/claims.toml; always exits 0
-# cmd: python3 tools/claims_check.py [--root DIR]
-# reads: site/data/claims.toml, ade/template.toml ([providers.*]), the surfaces it names, the GitHub description via gh
+# what: warn about each public surface that does not state a claim of site/data/claims.toml, and each behaviour row whose code changed without its docs; always exits 0
+# cmd: python3 tools/claims_check.py [--root DIR] [--base REF]
+# reads: site/data/claims.toml, ade/template.toml ([providers.*]), the surfaces it names, the GitHub description via gh, git diff against the base
 # writes: nothing; prints one line per missing claim, file:line or URL, and exits 0 whatever it finds
 import argparse
 import json
@@ -36,10 +36,45 @@ def claims(root):
     return out
 
 
+def changed_files(root, base):
+    """Paths changed since base (merge base with main when None), or None when git or the base is not usable."""
+    def git(*a):
+        out = subprocess.run(["git", "-C", str(root)] + list(a), capture_output=True, text=True, timeout=30)
+        return out.stdout if out.returncode == 0 else None
+    try:
+        ref = base or (git("merge-base", "HEAD", "main") or "").strip()
+        if not ref or git("rev-parse", "--verify", ref + "^{commit}") is None:
+            return None
+        diff = git("diff", "--name-only", ref)  # committed and working-tree changes alike
+        return None if diff is None else set(diff.split("\n"))
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def behaviour_warnings(root, base):
+    rows = tomllib.loads((root / "site/data/claims.toml").read_text(encoding="utf-8")).get("behaviour", [])
+    if not rows:
+        return []
+    changed = changed_files(root, base)
+    if changed is None:
+        print("claims check could not run the behaviour rows: no git or no such base")
+        return []
+    out = []
+    for r in rows:
+        if changed & set(r["code"]) and not changed & set(r["docs"]):
+            out.append("behaviour %s: %s changed but none of its docs did; unchanged: %s (%s)"
+                       % (r["id"], ", ".join(sorted(changed & set(r["code"]))), ", ".join(r["docs"]), r["what"]))
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=str(Path(__file__).resolve().parent.parent))
-    root = Path(ap.parse_args().root)
+    ap.add_argument("--base", default=None, help="git ref to compare against (default: merge base with main)")
+    args = ap.parse_args()
+    root = Path(args.root)
+    for w in behaviour_warnings(root, args.base):
+        print(w)
     repo = tomllib.loads((root / "site/data/claims.toml").read_text(encoding="utf-8"))["repo"]
     gh, gh_read, warned = None, False, 0
     for c in claims(root):

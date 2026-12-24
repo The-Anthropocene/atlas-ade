@@ -6,14 +6,19 @@
 #   an ade block in .git/info/exclude, ade-share.json (the share folders' entry names) in each lane's git dir
 import json
 import os
+import re
 import shutil
+import subprocess
+from datetime import datetime
 from pathlib import Path
 
 from ade import host
 from ade.gitx import git
+from ade.records import QUIET, read
 from ade.install import AGY, LOCAL
 from ade.refuse import refuse
 from ade.stages import Result, branch, lane_path, main, moved, premise
+from ade.survey import LOCKS
 
 
 def _hooks(ctx, lp):
@@ -75,6 +80,85 @@ def _snap(lp):
     return Path(r.stdout.strip()) / "ade-share.json" if r and r.returncode == 0 and r.stdout.strip() else None
 
 
+def _built(ctx, lp, rel, ignored):
+    """Give the lane the gitignored folders (dist/) in which this repo's package `rel` keeps what its package.json names, where the
+    lane has none or an older build: its tests start from the main checkout's build, and a build in the lane replaces that. False
+    when the build sits among the sources, which a lane's copy can't start from."""
+    try:
+        pkg = json.loads(host.read(lp / rel / "package.json"))
+    except ValueError:
+        return False
+    for f in re.findall(r'"([^"]*)"', json.dumps([pkg.get(k) for k in ("main", "module", "types", "exports", "bin")])):
+        p = Path(os.path.normpath(rel / f.split("*")[0]))
+        out = next((q for q in (p, *p.parents) if f"{q}/" in ignored), None)
+        if not out and str(p) in ignored:
+            return False
+        if out and (ctx.root / p).exists() and not ((lp / p).exists() and (lp / p).stat().st_mtime >= (ctx.root / p).stat().st_mtime):
+            shutil.rmtree(lp / out, ignore_errors=True)
+            shutil.copytree(ctx.root / out, lp / out, symlinks=True)
+    return True
+
+
+def _workspace(ctx, lp, src, dst):
+    """Where src, a shared node_modules, links to this repo's own packages (an npm, pnpm, yarn or bun workspace), make dst a real
+    folder of links with those aimed at the lane's copies: through one link the lane's tests would run the main checkout's code.
+    A later pass adds what was installed since. False for any other folder, and on Windows, where each link can cost a process."""
+    if os.name == "nt" or host.is_link(dst) or not src.is_dir():
+        return False
+    entries, own = [*src.iterdir(), *src.glob("@*/*"), *src.glob(".bin/*")], {}
+    for e in entries:
+        at = e.resolve() if host.is_link(e) else None
+        if at and at.is_relative_to(ctx.root) and "node_modules" not in at.relative_to(ctx.root).parts:
+            if (lp / at.relative_to(ctx.root) / "package.json").is_file():
+                own[e] = at.relative_to(ctx.root)
+    if own:
+        ignored = set(git(ctx.root, "ls-files", "-z", "-oi", "--exclude-standard", "--directory", "--", *map(str, own.values())).split("\0"))
+        own = {e: lp / rel for e, rel in own.items() if _built(ctx, lp, rel, ignored)}
+    scopes = {src / ".bin", *(e.parent for e in own)} - {src}  # real folders too, so a link in them leads to the lane's packages
+    for e in entries if own else ():
+        to = dst / e.relative_to(src)
+        if e in scopes or e.parent not in {src, *scopes} or to.exists() or host.is_link(to):
+            continue
+        to.parent.mkdir(parents=True, exist_ok=True)
+        if e.is_dir():
+            host.link_dir(own.get(e, e), to)
+        elif e.is_file():
+            shutil.copy2(e, to, follow_symlinks=False)
+    return bool(own)
+
+
+# What an install writes in a dependency folder every time: Composer, npm, pnpm, yarn 1 and yarn 4.
+STAMPS = ("composer/*.*", ".package-lock.json", ".modules.yaml", ".yarn-integrity", ".yarn-state.yml")
+
+
+def _real(ctx, lp, src, dst):
+    """Give the lane a real dependency folder where a link can't work: hard links to the packages, and copies of the files that an
+    install rewrites in place. Made again once the main checkout has installed since, but not where the lane's lock file differs from
+    its own: that card installs for itself."""
+    marks, mine = ({f for s in STAMPS for f in d.glob(s)} for d in (src, dst))
+
+    def put(a, b):
+        if Path(a) in marks:
+            return  # these go last, so a copy that was cut short is made again
+        if len(Path(a).relative_to(src).parts) > 2:
+            try:
+                return os.link(a, b)
+            except OSError:  # another disk, or another user's file
+                pass
+        shutil.copy2(a, b)
+
+    if dst.exists():
+        last = [max((f.stat().st_mtime for f in fs), default=0) for fs in (marks, mine)]
+        locks = [d / f for d in (ctx.root, src.parent) for f in ("composer.lock", *(name for name, _ in LOCKS))]
+        if last[0] <= last[1] or any(f.is_file() and at.is_file() and f.read_bytes() != at.read_bytes()
+                                     for f in locks for at in [lp / f.relative_to(ctx.root)]):
+            return
+        shutil.rmtree(dst)
+    shutil.copytree(src, dst, symlinks=True, copy_function=put)
+    for f in marks:
+        shutil.copy2(f, dst / f.relative_to(src))
+
+
 def share(ctx, lp):
     """Link each [lanes] share folder (dependencies such as node_modules or .venv, gitignored so a worktree lacks
     them) from the main checkout into the worktree, so its tests run without a fresh install."""
@@ -82,10 +166,17 @@ def share(ctx, lp):
     if names:
         _exclude(ctx, names)
     seen = {}
+    # Next.js builds nothing that is really outside the project's folder. PHP says where a file really is, so through a link Composer's
+    # autoloader, or PHPUnit, would find the main checkout, and a lane's tests would run its classes.
+    nextjs = os.name != "nt" and any((ctx.root / n / "next" / "package.json").is_file() for n in names)
     for n in names:
         src, dst = ctx.root / n, lp / n
-        if dst.exists() or host.is_link(dst):
+        if (src / "autoload.php").is_file() or (nextjs and src.name == "node_modules" and src.is_dir()):
+            _real(ctx, lp, src, dst)
+        if _workspace(ctx, lp, src, dst) or dst.exists() or host.is_link(dst):
             continue
+        if src.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)  # a gitignored folder the worktree lacks, or one whose tracked files a card deleted
         if src.is_dir():
             host.link_dir(src, dst)
             seen[n] = _entries(src)
@@ -133,6 +224,16 @@ def rename(ctx, old, new):
         log.replace(log.with_name(f"{new}.log"))
 
 
+def _held_since(ctx, c):
+    """When the card's last round landed or closed, if review's fallback = "hold" has held the card since; else None.
+    By time, not file order: another machine's rows are folded in after ours."""
+    ended = max(x["at"] for x in read(ctx, "card") if x["id"] == c["id"] and x.get("status") in ("landed", "closed"))
+    # That hold's row carries the builder engine, or, when the engine was unknown, only its text.
+    held = any(d.get("card") == c["id"] and d["at"] > ended and (d.get("builder") or "held: needs opposite review" in d.get("text", ""))
+               for d in read(ctx, "decision"))
+    return ended if held else None
+
+
 def run(ctx, c):
     lp = lane_path(ctx, c["id"])
     if (lp / ".git").exists():
@@ -157,7 +258,26 @@ def run(ctx, c):
     if not have and git(ctx.root, "rev-parse", "-q", "--verify", f"refs/heads/{main(ctx)}", check=False).returncode:
         refuse("lane.refused", f"no local trunk branch {main(ctx)} to start {branch(c['id'])} from",
                f"git branch {main(ctx)} <remote>/{main(ctx)}")
-    args = [str(lp), branch(c["id"])] if have else ["-b", branch(c["id"]), str(lp), main(ctx)]
+    # No local ade/<card> but one on the [git] remote (a lane moved between machines): start from it, not from trunk.
+    rb = f"refs/remotes/{ctx.cfg['git']['remote']}/{branch(c['id'])}"
+    # Not for a card that landed before (a recurring card's next round): that branch is an old round's, left by a closed PR,
+    # unless this round was pushed and held for the other engine's review since.
+    again = not have and any(x["id"] == c["id"] and x.get("status") == "landed" for x in read(ctx, "card"))
+    ended = _held_since(ctx, c) if again else None
+    listed = ""
+    if not have:  # one quiet fetch of this ref only, so a branch pushed since our last fetch is seen; failure carries on
+        r, b = ctx.cfg["git"]["remote"], branch(c["id"])
+        ask = ["ls-remote", r, f"refs/heads/{b}"] if again and not ended else ["fetch", "-q", r, f"+refs/heads/{b}:refs/remotes/{r}/{b}"]
+        try:
+            listed = git(ctx.root, *ask, check=False, timeout=15, env=QUIET).stdout.strip()
+        except (OSError, subprocess.SubprocessError):  # no network or a slow remote: build as before
+            pass
+    onorigin = not have and git(ctx.root, "rev-parse", "-q", "--verify", rb, check=False).returncode == 0
+    if ended and onorigin:  # the hold's push may have failed, so the tip itself must be newer than the last round's end
+        again = int(git(ctx.root, "log", "-1", "--format=%ct", rb).strip()) <= datetime.fromisoformat(ended).timestamp()
+    ignored = again and (onorigin or listed) and (f"ignored {ctx.cfg['git']['remote']}/{branch(c['id'])}: {c['id']} has landed "
+                                                  f"before, so that branch is an earlier round's; started from {main(ctx)}")
+    args = [str(lp), branch(c["id"])] if have else ["-b", branch(c["id"]), str(lp), rb if onorigin and not again else main(ctx)]
     if os.environ.get("CODEX_SANDBOX") or os.environ.get("CODEX_SANDBOX_NETWORK_DISABLED"):  # Codex sets these in its sandbox
         refuse("lane.sandboxed", "ADE is running inside a Codex sandbox, where git refs under .git and the build engines "
                "(codex app-server, claude) cannot run",
@@ -189,6 +309,6 @@ def run(ctx, c):
     submodules(ctx, lp)
     # The pick: say if main moved under the card's paths since it was written, so the builder rereads them, and if
     # the card names code its files do not hold. Both are notes, never stops; the builder is told the second too.
-    notes = [moved(ctx, c)] + [f"{c['id']} names {', '.join(missing)}, not yet in its files"
-                               for missing in [premise(ctx, c, lp)] if missing]
+    notes = [ignored, moved(ctx, c)] + [f"{c['id']} names {', '.join(missing)}, not yet in its files"
+                                        for missing in [premise(ctx, c, lp)] if missing]
     return Result("advance", "; ".join([f"lane {lp}", *filter(None, notes)]))

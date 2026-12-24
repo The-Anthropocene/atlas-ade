@@ -16,6 +16,14 @@ then = "wait"
 wait = "clean"
 run = "ade loop {card}"
 
+# The wait review returns: the opposite-review hold (no other engine on this seat). It holds its own question, so conduct holds the card on it.
+[[stop]]
+stage = "review"
+outcome = "wait"
+then = "wait"
+wait = "clean"
+run = "ade loop {card}"
+
 # A wait nobody has taught the route about: hold for a person rather than guess.
 [[stop]]
 stage = "*"

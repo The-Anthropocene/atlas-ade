@@ -49,7 +49,8 @@ timing = "timed? ?out|deadline exceeded|ETIMEDOUT|ECONNRESET|temporarily unavail
 #: How each card's separate checkout gets the folders it needs without installing them again.
 [lanes]
 # Gitignored folders a lane needs but a worktree does not check out, such as dependencies (["node_modules"],
-# [".venv"]). Each lane links them from the main checkout (a junction on Windows) instead of installing again.
+# [".venv"]). Each lane links them from the main checkout (a junction on Windows) instead of installing again. Where a link can't
+# work, it gets a real folder of hard links: PHP's vendor, and a Next.js project's node_modules.
 # A gitignored file works too (e.g. [".env"]): each lane gets its own copy of it, so an edit in a lane never reaches the main checkout.
 share = []
 
@@ -149,14 +150,15 @@ cmd = ["claude", "-p", "{prompt}", "--model", "{model}", "--permission-mode", "{
 timeout = 1800
 stall = 600  # seconds without a new byte in the lane log (0 = off); Codex lanes once sat silent 30 minutes when a retry finished in 36 s
 # lane_settings: every call passes --settings <.ade/lanes/<card>.settings.json> with the [permissions] allow and deny keys (held in an
-# untrusted checkout too) and, on macOS and on Linux with bwrap, a read sandbox denying [guards] secrets; elsewhere `ade hook bash` alone guards them.
+# untrusted checkout too) and, on macOS and on Linux where bwrap and socat work, a read sandbox denying [guards] secrets; elsewhere, or with `ade parts set sandbox=off`, ADE's hooks alone guard them.
 lane_settings = true
 # Fork arguments for [review] fork: `new` starts a session ({session} is ADE's id), `fork` branches one; codex and opencode name none, so always call cold.
 new = ["--session-id", "{session}"]
 fork = ["--resume", "{session}", "--fork-session"]
 # Dropped from the environment of each claude call: what a host Claude Code session (one that runs ade) sets, so the child
 # runs as your own login. ANTHROPIC_BASE_URL is here because a host points it at its own proxy; if you set it on purpose, remove it.
-# Keys and tokens (*_KEY, *_TOKEN, *_SECRET) never reach a lane, bar the engine's own auth variable (AUTH_ENV in providers.py).
+# Keys and tokens (*_KEY, *_TOKEN, *_SECRET) never reach a lane, bar the engine's own auth variable (AUTH_ENV in providers.py);
+# claude lanes also keep CLAUDE_CODE_OAUTH_TOKEN (the login from `claude setup-token`; LOGIN_ENV in providers.py), which other engines drop.
 # A host session's memory stores, thinking budget, MCP settings and cache TTL would otherwise reach the lane, so a lane's effort and cost are what its role says.
 scrub_env = ["CLAUDECODE", "CLAUDE_CODE_*", "CLAUDE_AGENT_SDK_*", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_PLUGIN_DATA",
              "ANTHROPIC_BASE_URL", "CLAUDE_MEMORY_STORES", "MAX_THINKING_TOKENS", "MCP_*", "ENABLE_PROMPT_CACHING_1H",
@@ -226,12 +228,12 @@ stall = 900  # agy's stream-json prints lines live (init at 2.5 s), so a log-gro
 fork = false
 # The files the fork parent reads, those that exist; when none do, no parent starts and the review runs cold.
 fork_reads = ["CHARTER.md", "ARCHITECTURE.md"]
-# "same": the reviewer role's own provider reviews. "opposite": the roster's other engine (claude <-> codex) than the one
-# the build stage used (read from that card's latest build usage row) reviews, with its model from the reviewer's models
-# table; when that provider is missing from PATH or has no model, the same engine reviews and the review row says why
-# (fallback: <why>). A builder engine with no opposite (opencode) prints "opposite review: no opposite for opencode,
-# using <engine>" and the same engine reviews. ADE_PROVIDER still forces every role.
+# "same": the reviewer role's own provider reviews. "opposite": the first engine, in [providers] order, other than the one
+# the build stage used (that card's latest build usage row) that is on PATH and has a reviewer model reviews; claude and
+# codex pair with each other first. When none qualifies, the same engine reviews and prints "opposite review: <why>". ADE_PROVIDER still forces every role.
 engine = "same"
+# With engine = "opposite" and none available: "same" reviews on the same engine; "hold" pushes ade/<card> and holds the card for a seat that has the other engine.
+fallback = "same"
 
 #: How ADE's conductor routes stops, waits and parks a card, and how much it may spend in a day or week.
 [conduct]

@@ -6,8 +6,11 @@
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 from ade import config, host, q
+from ade.gitx import git
+from ade.stages.test import import_env
 
 
 def add(p):
@@ -32,8 +35,10 @@ def run(args, cwd):
         # One argument is a shell line (pipes and all); several are an argv. Either way the exit code passes through.
         shell = len(args.cmd) == 1 and not re.fullmatch(r"[\w./+-]+", args.cmd[0])  # a bare word is a program, not a line
         argv = args.cmd[0] if shell else host.which(args.cmd)
+        top = Path(git(cwd, "rev-parse", "--show-toplevel").strip()).resolve()
+        env = None if top == ctx.root else import_env(ctx, top)  # in a lane, a builder's own test run sees its own change
         try:
-            r = subprocess.run(argv, shell=shell, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            r = subprocess.run(argv, shell=shell, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         except OSError as e:
             print(f"ade: cannot run {args.cmd[0]}: {e.strerror or e}", file=sys.stderr)
             return 127

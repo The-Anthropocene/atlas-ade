@@ -1,8 +1,8 @@
 # id: ade.stages.land
-# what: land stage: (with [land] github_approval on and push = "pr", a held card pushes ade/<card>, opens its PR, and a human GitHub APPROVED review other than the pusher answers its land question, by = person with the reviewer; never for a protected path),(a lane left mid-merge with trunk: every path resolved and staged, it commits the merge, reviews and tests that tree; else it names the files and the cure), (a land conflict or backstop stop merges trunk into the lane itself, naming only the files still unmerged, never the graph out file, which it renders on the merged tree and stages), (catch_up merges with --autostash: an uncommitted edit rides across, a conflicting one stays in the stash with the cure printed; a red suite whose reset the edit blocks says trunk is still on the merge, the files and the cure), (--catch-up: stops on a card lower in a stack, naming the top branch to catch up instead; else a landed card's (whatever [git] push says) remote ade/<card> gets fetched trunk merged in, in a scratch worktree, suite run, pushed as a fast-forward, a landed row with caught_up_from appended), (a card already landed under push = "pr" whose ade/<card> is missing on a reachable remote and whose commit is not in the fetched remote trunk is shipped again), clear land-* scratch worktrees over an hour old and prune git's worktree list (inside land.lock), stop a lane that changed a [land] ask path (or held by loop --hold-land, its question naming the card's paths) until a person answers land (a 'rework: TEXT' answer sends it back to build, then asks again), stop a lane that changed a [protected] path unless it is exactly what ade init renders (a lane that changes ade/install.py renders with its own copy, and then waits for a person's land, never an agent's), check what [graph] require asks for (noting the rest) and that the route still binds, merge one card at a time (main moved by another commit during the merge: no reset, no push, the arrivals named), note files outside the card's paths per [land] strays (each tagged deletes, adds or changes, deletions first), rerun reached tests if main moved under the lane, verdict and outcome, carry main's reds, net lines per component, then push (never a rehearsal's landing); under push = "pr" also read earlier ade/<card> PRs with gh, read-only, and carry an open one with a failed check or CHANGES_REQUESTED as a residuals row
+# what: land stage: (a card built by the fake engine stops here, unmerged, on a trunk with a remote), (with [land] github_approval on and push = "pr", a held card pushes ade/<card>, opens its PR, and a human GitHub APPROVED review other than the pusher answers its land question, by = person with the reviewer; never for a protected path),(a lane left mid-merge with trunk: every path resolved and staged, it commits the merge, reviews and tests that tree; else it names the files and the cure), (a land conflict or backstop stop merges trunk into the lane itself, naming only the files still unmerged, never the graph out file, which it renders on the merged tree and stages), (catch_up merges with --autostash: an uncommitted edit rides across, a conflicting one stays in the stash with the cure printed; a red suite whose reset the edit blocks says trunk is still on the merge, the files and the cure), (--catch-up: stops on a card lower in a stack, naming the top branch to catch up instead; else a landed card's (whatever [git] push says) remote ade/<card> gets fetched trunk merged in, in a scratch worktree, suite run, pushed as a fast-forward, a landed row with caught_up_from appended), (a card already landed under push = "pr" whose ade/<card> is missing on a reachable remote and whose commit is not in the fetched remote trunk is shipped again), clear land-* scratch worktrees over an hour old and prune git's worktree list (inside land.lock), stop a lane that changed a [land] ask path (or held by loop --hold-land, its question naming the card's paths) until a person answers land (a 'rework: TEXT' answer sends it back to build, then asks again), stop a lane that changed a [protected] path unless it is exactly what ade init renders (a lane that changes ade/install.py renders with its own copy, and then waits for a person's land, never an agent's), check what [graph] require asks for (noting the rest) and that the route still binds, merge one card at a time (main moved by another commit during the merge: no reset, no push, the arrivals named), note files outside the card's paths per [land] strays (each tagged deletes, adds or changes, deletions first), rerun reached tests if main moved under the lane, verdict and outcome, carry main's reds, net lines per component, then push (never a rehearsal's landing); under push = "pr" also read earlier ade/<card> PRs with gh, read-only, and carry an open one with a failed check or CHANGES_REQUESTED as a residuals row
 # cmd: -
 # reads: .ade/records.jsonl, lane worktree
-# writes: .ade/records.jsonl (a no-default land question, verdict, outcome (with each card proof's cmd, rc and output sha256; fail_proof when [tests] fail_proof is on; new literal pins per test file; adjusted: tests changed twice without their code; outside when the lane changes files outside the card), test_adjusted (card, test), card, residual), main branch (merge), the remote when [git] push = "land" (or "pr": records, ade/<card> and a pull request), moves .ade/lanes/<card>.log to .ade/logs/ (newest 20 kept)
+# writes: .ade/records.jsonl (a no-default land question, verdict, outcome (with each card proof's cmd, rc and output sha256; fail_proof when [tests] fail_proof is on; new literal pins per test file; changed_asserts: test files where an assertion on main got a new expected value; adjusted: tests changed twice without their code; outside when the lane changes files outside the card), test_adjusted (card, test), card, residual), main branch (merge), the remote when [git] push = "land" (or "pr": records, ade/<card> and a pull request), moves .ade/lanes/<card>.log to .ade/logs/ (newest 20 kept)
 import ast
 import os
 import contextlib
@@ -19,7 +19,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from ade import budget, decisions, graph, host, install, parts, push, records
+from ade import budget, decisions, graph, host, install, parts, providers, push, q, records
 from ade.config import KIT, load_at, matches
 from ade.gitx import git, msg
 from ade.refuse import Refusal, refuse
@@ -56,7 +56,7 @@ def unfed(ctx, lp, c, paths, key="require"):
     out = []
     for p in paths:
         f = g["files"].get(p)
-        if not f or f["test"] or matches(p, ctx.cfg["rigour"]["no_review"]) or matches(p, gcfg["untested_ok"]):
+        if not f or matches(p, gcfg["tests"]) or matches(p, ctx.cfg["rigour"]["no_review"]) or matches(p, gcfg["untested_ok"]):
             continue  # gone, a test itself, prose, or an argued exception
         missing = []
         if "tests" in want and not graph.tests_of(g, p):
@@ -73,7 +73,7 @@ def unbound(lp):
     itself is checked by its own code, so a verb renamed in the lane is read as renamed (ARCHITECTURE.md 12.6)."""
     kit = lp if (lp / "ade" / "cli.py").is_file() and (lp / graph.ROUTE).is_file() else KIT
     env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(kit), os.environ.get("PYTHONPATH", "")]).rstrip(os.pathsep)}
-    r = subprocess.run([sys.executable, "-m", "ade", "conduct", "--check"], cwd=lp, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+    r = subprocess.run([sys.executable, "-P", "-m", "ade", "conduct", "--check"], cwd=lp, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
     return (r.stdout + r.stderr).strip() if r.returncode else ""
 
 
@@ -327,6 +327,41 @@ def new_pins(ctx, c, paths):
     return out
 
 
+def asserts_by_test(src):
+    # {test function name: [source of each assert statement or assertX call in it]}; None if it will not parse.
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
+        return None
+    out = {}
+    for fn in ast.walk(tree):
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            out[fn.name] = [ast.unparse(x) for x in ast.walk(fn) if isinstance(x, ast.Assert)
+                            or (isinstance(x, ast.Call) and getattr(x.func, "attr", "").startswith("assert"))]
+    return out
+
+
+def changed_asserts(ctx, c, paths):
+    # Test files where a test on main and in the lane has an assertion main lacked in place of one it had: a changed expectation. A new or moved test does not count.
+    out = []
+    for f in changed_tests(paths):
+        old = git(ctx.root, "show", f"{main(ctx)}:{f}", check=False)
+        new = git(ctx.root, "show", f"{branch(c['id'])}:{f}", check=False)
+        if old.returncode or new.returncode:
+            continue
+        a, b = asserts_by_test(old.stdout), asserts_by_test(new.stdout)
+        if a is None or b is None:
+            continue
+        everywhere = [x for v in b.values() for x in v]
+        for name in a.keys() & b.keys():
+            gone = [x for x in a[name] if x not in b[name] and x not in everywhere]
+            fresh = [x for x in b[name] if x not in a[name]]
+            if gone and fresh:
+                out.append(f)
+                break
+    return out
+
+
 KEY_SHAPE = re.compile(r"AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}|PRIVATE KEY")
 
 
@@ -452,7 +487,8 @@ def regenerated(ctx, c):
     mine = dirty(ctx)  # read before the render: a person's own skill edit is never staged into the merge commit
     if not settle(ctx, ctx.root):  # not only generated files, or the render failed: the caller aborts the merge
         return False
-    git(ctx.root, "add", "--", *[x for x in (install.SKILL, install.SKILL_CODEX) if x not in mine and (ctx.root / x).is_file()])
+    skills = {install.own_name(ctx.root, x) for x in (install.SKILL, install.SKILL_CODEX) if (ctx.root / x).is_file()} - {None, *mine}
+    git(ctx.root, "add", "--", *sorted(skills))
     return not git(ctx.root, "commit", "-q", "--no-edit", check=False).returncode
 
 
@@ -863,6 +899,10 @@ def run(ctx, c, catch=False):
     if loose:  # the tests ran on these, but only commits merge, and the lane is removed with --force after landing
         return Result("needs-judgement", f"the lane has uncommitted edits that landing would discard: {', '.join(loose)}",
                       f"commit them in {lp}, or have the project ignore files its tests write, then `ade loop {c['id']}`")
+    built = [r for r in records.read(ctx, "usage") if r.get("card") == c["id"] and r.get("stage") == "build"]  # who built the lane, not who lands it
+    if (providers.engine(ctx, "builder", card=c) == "fake" or (built and built[-1].get("provider") == "fake")) and push.remote(ctx):  # a rehearsal has no remote; a real trunk takes no fake work
+        return Result("needs-judgement", "the fake engine built this lane, and it never lands on a trunk with a remote; try it in an empty folder (mkdir ade-try)",
+                      f"for real work, `ade card close {c['id']} --why \"built by the fake engine\"` and card the work again, then `ade loop` the new card without ADE_PROVIDER=fake")
     prot = protected_changes(ctx, c, lp)
     if prot:  # whatever wrote it: the hooks only see Claude's own tools
         refuse("guard.protected", f"the lane changes protected config {', '.join(prot)}",
@@ -901,6 +941,7 @@ def run(ctx, c, catch=False):
     found = new_pins(ctx, c, paths)  # a note only: never blocks
     moved, twice = adjusted(ctx, c, lp, paths)  # likewise
     keys = key_lines(ctx, c)  # likewise
+    edited = changed_asserts(ctx, c, paths)  # likewise
     # One runway: lanes build side by side, but only one lands at a time, so each merge and its check see a main
     # that holds still.
     ctx.state.mkdir(parents=True, exist_ok=True)
@@ -922,12 +963,17 @@ def run(ctx, c, catch=False):
         else:
             main_sha = git(ctx.root, "rev-parse", "HEAD")
             net = budget.net_by_component(ctx, f"{main(ctx)}...{branch(c['id'])}")
-            r = git(ctx.root, "merge", "--no-ff", "-q", "-m", msg(ctx, f"land {c['id']}: {c['title']}") + (f"\n\nWhy: {c['why']}" if c.get("why") else ""), branch(c["id"]), check=False)
+            r = git(ctx.root, "merge", "--no-ff", "-q", "-m", msg(ctx, f"land {c['id']}: {c['title']}", f"Why: {c['why']}" if c.get("why") else ""), branch(c["id"]), check=False)
             if r.returncode and regenerated(ctx, c):  # only the generated graph clashed: render it on the merged tree
                 r = subprocess.CompletedProcess([], 0)
             if r.returncode:
                 clash = git(ctx.root, "diff", "--name-only", "--diff-filter=U", check=False).stdout.splitlines()
+                merged = not clash and git(ctx.root, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).returncode == 0
                 git(ctx.root, "merge", "--abort", check=False)
+                if merged:  # the merge is clean: the repo's own hook, or commit signing, refused its commit
+                    said = q.emit(ctx, (r.stdout + r.stderr).strip(), "git merge", r.returncode, c["id"])
+                    return Result("needs-judgement", f"{branch(c['id'])} merges cleanly, but the repo's hook or commit signing refused the merge commit:\n{said}",
+                                  f"fix what it names (`ade card edit {c['id']} --title TEXT` if it is the message), then `ade loop {c['id']}`")
                 if not clash:  # git refused before merging anything (say, a staged file): its reason, not a conflict
                     why = next((l.strip() for l in (r.stderr or r.stdout or "").splitlines() if l.strip()), "git gave no reason")
                     return Result("wait", f"git would not merge {branch(c['id'])}: {why[:200]}",
@@ -973,6 +1019,7 @@ def run(ctx, c, catch=False):
                                         **({"proofs": proofs} if proofs else {}), **({"pins": found} if found else {}),
                                         **({} if flip is None else {"fail_proof": flip}),
                                         **({"adjusted": twice} if twice else {}),
+                                        **({"changed_asserts": edited} if edited else {}),
                                         **({"outside": out} if out else {})})
         records.append(ctx, "card", {"id": c["id"], "status": "landed", "commit": sha})
         reds = carry(ctx, c, t, main_sha)
@@ -980,7 +1027,8 @@ def run(ctx, c, catch=False):
         # Forced: the lane's commits are merged, and what is left in it is what its tests wrote (a log, a cache).
         # A lane git cannot remove (on Windows, a terminal open in it) must not stop the push: say which folder to delete.
         if git(ctx.root, "worktree", "remove", "--force", str(lp), check=False).returncode == 0:
-            git(ctx.root, "branch", "-q", "-d", branch(c["id"]))
+            # -D: merged above; -d would compare with the upstream an adopted lane tracks and refuse.
+            git(ctx.root, "branch", "-q", "-D", branch(c["id"]))
         else:
             print(f"note: git could not remove the lane folder {lp}; delete it by hand")
         keep_log(ctx, c["id"])
@@ -1000,6 +1048,8 @@ def run(ctx, c, catch=False):
             print(f"noted, not blocking: {n} new literal pins in {f} (a pin is an assert against a number of 100 or more or a list of 3+ items; derive the expected value if it is a count or list that will drift, leave it if it is a true fixed value)")
         for k in keys:
             print(f"noted, not blocking: {k} looks like a key")
+        for f in edited:
+            print(f"noted, not blocking: changed an existing assertion in {f}")
         for f in twice:
             print(f"noted, not blocking: {f} was adjusted without its code twice; derive its expectation or delete it")
         if reds:

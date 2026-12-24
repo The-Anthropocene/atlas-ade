@@ -108,6 +108,11 @@ lines = 900
 globs = ["ade/verbs/cockpit.py", "ade/verbs/watch.py", "ade/orca.py", "ade/display.py", "ade/herdr.py", "ade/home.py", "ade/mods/*"]
 lines = 600
 
+[budgets.components.menu]
+# The menu trial (Desk q154): its own row with the 600 cap; archived to the ideas board if not a flyer by 1.5.0.
+globs = ["ade/verbs/menu.py", "ade/menu.py"]
+lines = 600
+
 [budgets.components.rehearse]
 globs = ["ade/verbs/rehearse.py"]
 lines = 400
@@ -115,17 +120,24 @@ lines = 400
 [review]
 # Trial: opposite-engine review where codex is on PATH; elsewhere the same engine reviews and the review_verdict row says why. Assess after 15 opposite-reviewed cards; revert both lines if no value.
 engine = "opposite"
+# With no opposite engine on this seat, push the lane and hold the card for a seat that has one, instead of a same-engine review.
+fallback = "hold"
 
 # Claude effort named per role (Desk q124): medium is Claude Code's documented default for these models, so naming it should change nothing.
+# Opus 5.6 role trial from 21 Dec (owner's pick): Opus on high effort for the pilot, Opus on low effort for builders.
+# Compared on 28 Dec with the Sonnet builds before it: cost per landed card, red tests, safeguard switches.
 [roles.pilot]
-effort = { claude = "medium" }
+effort = { claude = "high" }
 
 [roles.builder]
-effort = { claude = "medium" }
+models = { claude = "opus" }
+effort = { claude = "low" }
 
-# Reviewer trial (Desk q124): claude effort low for one week from this commit, then keep or revert on cost per landed card and red tests.
+# Reviewer: Opus on high effort, tried in the same trial and ended if safety safeguards interfere with reviews
+# (before it, from 17 Dec: Opus on low effort). The other engines keep the template's reviewer models.
 [roles.reviewer]
-effort = { claude = "low", codex = "medium" }
+models = { claude = "opus" }
+effort = { claude = "high", codex = "medium" }
 
 # Every machine lands through a pull request (c1108): a fresh clone
 # that lacks a local edit would otherwise push main directly, as c1104 did on 20 Nov.

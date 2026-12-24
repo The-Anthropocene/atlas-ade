@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 
-from ade import budget, decisions, graph, host, install, providers, q, records
+from ade import budget, decisions, graph, host, install, parts, providers, q, records
 from ade.config import matches
 from ade.gitx import git, msg
 from ade.stages import Result, branch, land, lane, lane_path, main, premise, test
@@ -16,7 +16,7 @@ from ade.stages import Result, branch, land, lane, lane_path, main, premise, tes
 def _feed(ctx):
     need = ctx.cfg["graph"]["require"]
     parts = (["a test that imports it"] if "tests" in need else []) + (["the five-line header"] if "header" in need else [])
-    return " and ".join(parts) or "nothing extra"
+    return f"Land checks that every code file you add or change has {' and '.join(parts)}; add it in this change.\n" if parts else ""
 
 
 # The testing rule (CHARTER rule 10): tests are few, robust and documented, and assert what stays true.
@@ -103,8 +103,24 @@ def regenerate(ctx, lp, untracked=True, paths=()):
                 _told.append(1)
             continue
         host.write(skill, text)
-        written.append(str(skill.relative_to(lp)))
-    return written
+        written.append(install.own_name(lp, skill.relative_to(lp)))
+    return [x for x in written if x]  # None: a folder linked to somewhere outside the repo, so nothing for git
+
+
+def settle(ctx, c, lp):
+    """Render and commit the lane's graph where it is stale, before the review as well as before the tests, so the tree the
+    review approves is the one land merges. None once settled, else the Result that stops."""
+    if "graph" in parts.off(ctx.cfg) or not test.graph_stale(ctx, lp, c["paths"]):
+        return None
+    try:
+        written = regenerate(ctx, lp, paths=c["paths"])
+    except (OSError, subprocess.SubprocessError) as e:
+        return Result("needs-judgement", f"{ctx.cfg['graph']['out']} is stale in the lane and regenerating it failed: {str(e)[:80]}",
+                      f"cd {lp} && ade graph, fix what it names, commit; then `ade loop {c['id']}`")
+    git(lp, "add", "--", *written)
+    if git(lp, "diff", "--cached", "--quiet", check=False).returncode:
+        return commit(ctx, c, lp, msg(ctx, f"{c['id']}: regenerate graph"))
+    return None
 
 
 def project_rules(ctx, role, files, card=None):
@@ -148,17 +164,20 @@ def hooks_gate(ctx, c):
         q = records.append(ctx, "decision", {"text": f"{c['id']}: {providers.engine(ctx, 'builder', card=c)}'s hooks are not present and trusted, so its lane would run without ADE's guards",
                                              "kind": "question", "rec": "hooks", "paths": [], "default": "", "deadline": records.today().isoformat(),
                                              "card": c["id"]}, prefix="d")
-    return Result("wait", q["text"], f"ade decide --answer {q['id']} show (print the cure) | once (fly this card unhooked) | always (you set [guards] unhooked = \"allow\" in ade.toml)"), None
+    return Result("wait", q["text"], decisions.choice(q) + ' (always: you set [guards] unhooked = "allow" in ade.toml)'), None
 
 
 def run(ctx, c):
     lp = lane_path(ctx, c["id"])
     rw = rework(ctx, c)
     # A landing cut off after its merge leaves main holding the lane, so main..HEAD is empty but the work is built.
-    if (rw is None and int(git(lp, "rev-list", "--count", f"{main(ctx)}..HEAD"))) or land.merge_of(ctx, c):
+    if land.merge_of(ctx, c):
         return Result("advance", "already built")
+    if rw is None and int(git(lp, "rev-list", "--count", f"{main(ctx)}..HEAD")):
+        return settle(ctx, c, lp) or Result("advance", "already built")  # a commit made by hand may have left the graph stale
     prompt = (f"You are the ADE builder in {lp}. Card {c['id']}: {c['title']}{chr(10) + 'Why: ' + c['why'] if c.get('why') else ''}\nPaths: {', '.join(c['paths'])}\n"
               f"Done when: {c['done']}\nMake the smallest change that meets it. Do not commit; the driver commits.\n"
+              f"Change files with your edit tools (Edit or Write), never through a shell heredoc, sed -i or a redirect.\n"
               f"Keep working until the done line is met; do not stop to ask or to check in unless you are blocked, "
               f"and then say what blocks you.\n"
               f"If the done line is already met at base with no change, make none and end with the last line "
@@ -166,7 +185,7 @@ def run(ctx, c):
               f"use MET only when you changed no file, and if you edited anything, end with {DONE}.\n"
               f"If the done line asks for evidence this lane cannot produce (a screenshot, a browser walk, a run on "
               f"another machine or a command you may not run), write one line \"OWED: <what>\" before your last line.\n"
-              f"Land checks that every code file you add or change has {_feed(ctx)}; add it in this change.\n{TESTS}\nRun tests, builds and anything long as `ade q run -- <command>`.\n"
+              f"{_feed(ctx)}{TESTS}\nRun tests, builds and anything long as `ade q run -- <command>`.\n"
               f"When the card's done line is met, end your answer with a last line: {DONE}\n"
               f"DONE means the card's edits are made: the driver regenerates the graph and the test stage runs the "
               f"tests, so a command you may not run is no reason to withhold {DONE} (say which in your answer).")

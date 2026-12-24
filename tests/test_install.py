@@ -51,7 +51,8 @@ class InstallTest(FixtureCase):
         self.assertIn(".claude/settings.local.json", (self.repo / ".gitignore").read_text().splitlines())
         self.assertNotIn("settings.local.json", self.git("ls-files"))
         commands = [h["command"] for v in local["hooks"].values() for e in v for h in e["hooks"]]
-        self.assertTrue(commands and all(c.startswith(install.ade_cmd() + " ") for c in commands), commands)
+        ours = {install.hook_cmd(install.ade_cmd(), verb) for _, _, verb in install.HOOKS}
+        self.assertTrue(commands and all(c in ours for c in commands), commands)
         self.assertEqual(sorted(_blocking(local)), sorted([c for c in commands if c.endswith(install._GUARDS)]))
         before = self.git("status", "--porcelain")
         self.assertEqual(self.ade("init")[0], 0)
@@ -125,7 +126,7 @@ class InstallTest(FixtureCase):
         got = json.loads(cp.read_text())["hooks"]
         self.assertEqual(got["PostToolUse"][0], mine)
         flat = sorted((ev, e.get("matcher"), h["command"]) for ev, v in got.items() for e in v for h in e["hooks"] if h["command"] != "npx mine")
-        self.assertEqual(flat, sorted((ev, m, f"{install.ade_cmd()} {verb}") for ev, m, verb in install.HOOKS))
+        self.assertEqual(flat, sorted((ev, m, install.hook_cmd(install.ade_cmd(), verb)) for ev, m, verb in install.HOOKS))
         self.assertEqual(sorted(_blocking(json.loads(cp.read_text()))), sorted([c for _, _, c in flat if c.endswith(install._GUARDS)]))
         self.assertIn(".codex/hooks.json", (self.repo / ".gitignore").read_text().splitlines())
         self.assertEqual(self.ade("uninstall")[0], 0)
@@ -157,7 +158,7 @@ class InstallTest(FixtureCase):
         self.assertNotIn("statusLine", settings)
         self.assertEqual(local["permissions"], {"allow": ["Bash(npm test)"]})
         commands = [h["command"] for v in local["hooks"].values() for e in v for h in e["hooks"]]
-        self.assertEqual(sorted(commands), sorted(f"{install.ade_cmd()} {verb}" for _, _, verb in install.HOOKS))
+        self.assertEqual(sorted(commands), sorted(install.hook_cmd(install.ade_cmd(), verb) for _, _, verb in install.HOOKS))
         self.assertEqual(self.ade("init")[0], 0)  # a rerun replaces, never doubles
         self.assertEqual(json.loads(lp.read_text()), local)
 
@@ -175,7 +176,7 @@ class InstallTest(FixtureCase):
         lp = self.repo / ".claude/settings.local.json"
         local = json.loads(lp.read_text())
         commands = [h["command"] for v in local["hooks"].values() for e in v for h in e["hooks"]]
-        self.assertEqual(sorted(commands), sorted(f"{want} {verb}" for _, _, verb in install.HOOKS))
+        self.assertEqual(sorted(commands), sorted(install.hook_cmd(want, verb) for _, _, verb in install.HOOKS))
         self.assertTrue(local["statusLine"]["command"].startswith(f"{want} "))
         # A lane is a worktree of tracked files; it gets this machine's hooks copied in at pick.
         self.ade("card", "add", "note", "--path", "app/calc.py", "--done", "noted")
@@ -196,7 +197,7 @@ class InstallTest(FixtureCase):
             self.assertEqual(install.ade_cmd(), f'"{mine.as_posix()}"')
             self.install()
         commands = [h["command"] for v in json.loads(lp.read_text())["hooks"].values() for e in v for h in e["hooks"]]
-        self.assertEqual(sorted(commands), sorted(f'"{mine.as_posix()}" {verb}' for _, _, verb in install.HOOKS))
+        self.assertEqual(sorted(commands), sorted(install.hook_cmd(f'"{mine.as_posix()}"', verb) for _, _, verb in install.HOOKS))
 
     def test_settings_rules_are_exactly_ade_toml_and_a_false_key_drops_a_template_rule(self):
         # Guards the contract: permissions in settings.json and the lane settings are what ade.toml owns, no more.

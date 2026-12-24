@@ -10,10 +10,11 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
-from ade import config, firstrun, guard, host, install, parts, providers, push, records, stages, starters, survey
+from ade import config, firstrun, guard, host, install, parts, providers, push, q, records, stages, starters, survey
 from ade.gitx import git, msg
 from ade.refuse import refuse
 from ade.verbs import loop, setup
@@ -27,30 +28,51 @@ def add(p):
     p.add_argument("--no-commit", action="store_true", help="in an existing repo, leave the written files uncommitted")
 
 
-NOTES_KEEP = 1 << 20  # bytes of the grep-notes log init keeps
+def _memory_ctx(root, text):
+    # The config the proposed ade.toml TEXT would give, without writing it.
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "ade.toml").write_text(text, encoding="utf-8")
+        return config.Ctx(Path(root).resolve(), config.load_at(tmp).cfg)
 
 
-def _trim_notes(log):
-    """Keep the last ~1 MB of the grep-notes log, from a whole line, via a temp file and os.replace."""
-    try:
-        if log.stat().st_size <= NOTES_KEEP:
-            return
-        with log.open("rb") as f:
-            f.seek(-NOTES_KEEP, 2)
-            tail = f.read()
-        tail = tail[tail.find(b"\n") + 1:]
-        tmp = log.with_name(log.name + ".tmp")
-        tmp.write_bytes(tail)
-        os.replace(tmp, log)
-    except OSError:
-        pass
+def _blocked(root, rels):
+    # The first planned path that could not be written: its nearest existing parent (or the file itself) is not writable.
+    for rel in rels:
+        p = Path(root) / rel
+        if p.exists() and not p.is_dir():
+            ok = os.access(p, os.W_OK)
+        else:
+            q = p.parent
+            while not q.exists() and q != q.parent:
+                q = q.parent
+            ok = os.access(q, os.W_OK | os.X_OK)
+        if not ok:
+            return rel
+    return None
 
 
-def _pick(args, folder):
-    # A first ade.toml opens in the setup picker, only when a person is at the terminal.
-    if not args.yes and sys.stdin.isatty() and sys.stdout.isatty():
-        setup.run(args, folder)
-    return config.load_at(folder)
+def _first_text(args, root, text, starter=()):
+    """The ade.toml text a first run writes, or None when the person cancels; writes nothing either way.
+    The picker works on the text in memory; every planned path is checked writable before the first write.
+    starter: the files a new project gets besides the ones init owns."""
+    ctx = _memory_ctx(root, text)
+    interactive = not args.yes and sys.stdin.isatty() and sys.stdout.isatty()
+    if interactive:
+        rels = dict.fromkeys([*(r for r, _ in install.plan(ctx, text, with_graph=False)), *starter, ctx.cfg["graph"]["out"]])
+        print(f"ade init will write ade.toml ({len(text.splitlines())} lines) and {len(rels) - 1} more file(s):")
+        print("".join(f"  {r}\n" for r in rels if r != "ade.toml"), end="")
+        try:
+            text = setup.pick(text, parts.off(ctx.cfg), ctx.cfg["parts"]["override"])
+        except (KeyboardInterrupt, EOFError):
+            text = None
+        if text is None:
+            return None
+        ctx = _memory_ctx(root, text)
+    rels = [r for r, _ in install.plan(ctx, text, with_graph=False)] + [".ade/kit.json"]
+    if (bad := _blocked(root, rels)):
+        refuse("init.refused", f"{bad} is blocked (not writable here), so init wrote nothing",
+               "rerun ade init in a normal shell (an agent sandbox may protect it)")
+    return text
 
 
 _JUNK = {".git", ".ds_store", "thumbs.db", "desktop.ini"}  # OS litter, not project files
@@ -166,16 +188,20 @@ def start(folder, starter, dry_run, args):
         print("plus the generated settings, agents, AGENTS.md and graph; nothing written")
         return 0
     _identity(folder)
-    if config.toplevel(folder) is None:
-        git(folder, "init", "-q", "-b", "main")
-    else:  # a folder where git init already ran keeps that branch as trunk
+    if repo := config.toplevel(folder) is not None:  # a folder where git init already ran keeps that branch as trunk
         here = git(folder, "symbolic-ref", "-q", "--short", "HEAD", check=False).stdout.strip()
         if here:
             line = survey.apply('main = "main"', {"main": here})  # the toml holds only non-default keys
             toml = files["ade.toml"]
             files["ade.toml"] = toml.replace("[git]\n", f"[git]\n{line}\n", 1) if "[git]\n" in toml else f"{toml}\n[git]\n{line}\n"
+    files["ade.toml"] = _first_text(args, folder, files["ade.toml"], sorted(files))
+    if files["ade.toml"] is None:
+        print("ade init: nothing written")
+        return 0
+    if not repo:
+        git(folder, "init", "-q", "-b", "main")
     wrote = _write(folder, sorted(files.items()), False)
-    ctx = _pick(args, folder)
+    ctx = config.load_at(folder)
     _install(folder, ctx, False, wrote)
     git(folder, "add", "-A")
     git(folder, "commit", "-q", "-m", msg(ctx, f"start {folder.name} with ade ({starter} starter)"))
@@ -303,14 +329,18 @@ def run(args, cwd):
             print(f"ade init: keeping {len(kept)} rule(s) from .claude/settings.json" + (" (--dry-run would write them to ade.toml):" if args.dry_run else " in ade.toml"))
             if args.dry_run:
                 print("\n".join(f"  {k:<5} {r}" for k, r in kept))
-                for k, r in kept:  # the real init writes them to ade.toml first, so the settings diff keeps them
-                    ctx.cfg["permissions"][k][r] = "kept from .claude/settings.json"
         text = firstrun.with_defaults(survey.apply(host.read(install.TEMPLATE), pick), kept)  # the one text a dry run shows and a real run writes
-        if not args.dry_run:
+        if args.dry_run:
+            ctx = _memory_ctx(root, text)  # every line below speaks for the ade.toml the real init would write
+        else:
+            text = _first_text(args, root, text)
+            if text is None:
+                print("ade init: nothing written")
+                return 0
             host.write(root / "ade.toml", text)
             print("wrote ade.toml")
             made = ["ade.toml"]
-            ctx = _pick(args, root)
+            ctx = config.load_at(root)
     engines = install.engines(ctx)
     if firstrun.is_root() and (root / "ade.toml").is_file() and ctx.cfg["permissions"]["lane_mode"] == "bypassPermissions":
         print('ade.toml [permissions] lane_mode = "bypassPermissions": Claude Code refuses it as root; change it to "auto"')
@@ -361,7 +391,6 @@ def run(args, cwd):
         if dropped := records.prune(ctx):
             print(f"ade init: archived {dropped} non-durable rows older than 30 days from .ade/records.jsonl to .ade/records-archive.jsonl")
         ctx.state.mkdir(exist_ok=True)
-        _trim_notes(ctx.state / "grep-notes.jsonl")
         old = _stamp(ctx)  # None on a first install: no news
         if old and old != install.kit():
             _news(ctx, old)
@@ -374,7 +403,7 @@ def run(args, cwd):
             left = [e[3:] for e in out if e.startswith(("?? ", "A  ")) and e[3:] not in changed + made]
     if args.dry_run:  # what the real run does beyond the file diffs above
         if first:
-            print(f"would write ade.toml  {len(text.splitlines())} lines (lane_mode and engine choices as named above)")
+            print(f"would write ade.toml  {len(text.splitlines())} lines (engines as named above; lanes run with [permissions] lane_mode = \"{ctx.cfg['permissions']['lane_mode']}\")")
         if git(root, "rev-parse", "-q", "--verify", f"refs/heads/{records.BRANCH}", check=False).returncode:
             print(f"would create branch {records.BRANCH} (the records live there)")
         print("would write .ade/ (records.jsonl, template.toml, kit.json" + ("" if first else ", news.md on an upgrade") + ")")
@@ -386,33 +415,43 @@ def run(args, cwd):
         print("ade init: up to date")
     elif args.dry_run:
         print(f"ade init --dry-run: {len(changed)} file(s) would change; nothing written"
-              + ("" if args.no_commit else f"; ade init will commit them as '{subject}' (--no-commit leaves them for you)"))
+              + ("" if args.no_commit else f"; ade init will commit all but this machine's own files as '{msg(ctx, subject)}' (--no-commit leaves them for you)"))
     elif args.no_commit:
         print("next: review and commit these files, then `ade card add` and `ade loop <card>`")
     else:
         # Exactly the files written, by path, so the person's other changes stay unstaged and out of the commit.
         # Ignored ones (settings.local.json) are written but never committed; git add refuses them by name.
-        ignored = set(git(root, "check-ignore", "--", *made, *changed, *left, check=False).stdout.splitlines())
+        files = list(dict.fromkeys(x for x in (install.own_name(root, p) for p in made + changed + left) if x))
+        ignored = set(git(root, "check-ignore", "--", *files, check=False).stdout.splitlines())
         # Per-machine files hold this machine's absolute ade path: never committed, even when the repo already tracks them.
-        local = {install.LOCAL, install.CODEX, install.AGY}
+        local = {install.own_name(root, x) for x in (install.LOCAL, install.CODEX, install.AGY)} - {None}
         for f in git(root, "ls-files", "--", *sorted(local), check=False).stdout.splitlines():
             print(f"{f} is per-machine (it holds this machine's ade path) and was left out of the commit; untrack it: git rm --cached {f}")
-        paths = [p for p in made + changed + left if p not in ignored and p not in local]
+        paths = [p for p in files if p not in ignored and p not in local]
         if paths:
             git(root, "add", "--", *paths)
             # Files rewritten identical to HEAD (uninstall then init) leave nothing to commit.
             if git(root, "diff", "--cached", "--quiet", "--", *paths, check=False).returncode == 1:
-                r = git(root, "commit", "-q", "-m", msg(ctx, subject), "--", *paths, check=False)
-                if r.returncode:
-                    last = (r.stderr.strip() or r.stdout.strip()).splitlines()[-1:] or ["no output"]
-                    print(f"ade init: the files are staged but the commit was refused: {last[0]}")
-                    print("cure: set [git] commit_prefix in ade.toml to what the commit-msg hook wants and rerun `ade init`, or commit the staged files by hand")
+                for _ in range(2):  # twice: a hook that reformats what it is given refuses once, then takes its own fix
+                    git(root, "add", "--", *paths)
+                    r = git(root, "commit", "-q", "-m", msg(ctx, subject), "--", *paths, check=False)
+                    if not r.returncode:
+                        break
+                else:
+                    print("ade init: the files are staged, but the repo's hook or commit signing refused the commit:\n"
+                          + q.emit(ctx, (r.stdout + r.stderr).strip() or "no output", "git commit", r.returncode))
+                    print("cure: fix what it names and rerun `ade init`, or commit the staged files by hand; [git] commit_prefix in ade.toml sets how ADE's commit messages start")
                     return 1
-                print(f"committed: {subject} (undo: git reset --soft HEAD~1; --no-commit or --dry-run skips the commit)")
+                undo = "git update-ref -d HEAD" if unborn else "git reset --soft HEAD~1"  # a first commit has no parent to go back to
+                print(f"committed: {subject} (undo: {undo}; --no-commit or --dry-run skips the commit)")
         print("next: `ade card add` and `ade loop <card>`")
     if unborn and not args.dry_run:
         # Lanes branch from committed files, so what a first commit left untracked is invisible to them.
         rest = [x for x in git(root, "ls-files", "--others", "--exclude-standard").splitlines() if x]
+        hide = [x for x in rest if guard.secret(ctx.cfg, str(root / x), str(root), str(root))]
+        if hide:
+            print(f"note: {', '.join(hide)} may hold secrets: list it in .gitignore before you commit the rest")
+        rest = [x for x in rest if x not in hide]
         if rest:
             more = f" and {len(rest) - 3} more" if len(rest) > 3 else ""
             print(f"note: this repo had no commits; {', '.join(rest[:3])}{more} still untracked: lanes branch from committed files: commit them first")

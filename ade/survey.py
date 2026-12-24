@@ -22,7 +22,22 @@ CODE_EXT = {".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts",
 LOCKS = [("package-lock.json", "npm ci"), ("pnpm-lock.yaml", "pnpm install --frozen-lockfile"),
          ("yarn.lock", "yarn install --frozen-lockfile"),
          ("bun.lock", "bun install --frozen-lockfile"), ("bun.lockb", "bun install --frozen-lockfile")]
-DEPS = ["node_modules", ".venv", "venv", "vendor"]
+# Test scripts that wait for the next edit when they are done (Create React App's and Angular's own, or a watch flag), so a card's tests
+# would only end at [tests] timeout, and the flags that make each run once.
+WATCH = [(r"\b(react-scripts|craco|react-app-rewired)\s+test\b|\bjest\b.*\s--watch(All)?\b(?!=)", "--watch=false --watchAll=false"),
+         (r"\bng\s+test\b", "--watch=false"), (r"\bvitest\b.*\s(watch|dev|-w|--watch)\b(?!=)", "--run"),
+         (r"\bmocha\b.*\s(-w|--watch)\b(?!=)|\bnode\s(?=.*--test\b).*--watch\b", "--no-watch")]
+
+
+def _once(script):
+    """The flags that make a package.json test script run once: they reach its last command, so only that one counts."""
+    last = re.split(r"&&|\|\||[;|]", script)[-1]
+    return "" if re.search(r"watch(All)?=false|--no-watch", last) else next((flags for pat, flags in WATCH if re.search(pat, last)), "")
+
+
+def _venvs(at):
+    """The virtual environments in a folder: .venv, venv, or whatever holds a pyvenv.cfg (env and ENV are in GitHub's own .gitignore)."""
+    return dict.fromkeys((".venv", "venv", *sorted(p.parent.name for p in at.glob("*/pyvenv.cfg"))))
 
 
 def _venv_python(root, venv):
@@ -30,6 +45,27 @@ def _venv_python(root, venv):
     if not (root / venv / "bin").is_dir() and (root / venv / "Scripts").is_dir():
         return f"{venv}/Scripts/python.exe"
     return f"{venv}/bin/python"
+
+
+def _uv_run(pyproject):
+    """`uv run`, plus the flag that brings pytest in where a plain one leaves it out: a group that isn't on by default (requests keeps it in
+    `test`), or an extra. "" when pyproject.toml never names pytest."""
+    try:
+        d = tomllib.loads(pyproject)
+    except tomllib.TOMLDecodeError:
+        return ""
+    key, project, uv = lambda k: re.sub(r"[-_.]+", "-", k).lower(), d.get("project", {}), d.get("tool", {}).get("uv", {})
+    groups = {key(k): v for k, v in d.get("dependency-groups", {}).items()}
+
+    def has(reqs, seen=()):  # pytest or a plugin of it, by way of an include-group too
+        return any(re.match(r"pytest(?![a-z0-9])", r, re.I) if isinstance(r, str) else
+                   (g := key(r.get("include-group", ""))) not in seen and has(groups.get(g, []), (*seen, g)) for r in reqs)
+    on = uv.get("default-groups", ["dev"])
+    if any(map(has, (project.get("dependencies", []), uv.get("dev-dependencies", []), *(groups.get(key(g), []) for g in (groups if on == "all" else on))))):
+        return "uv run"
+    flags = [f"--{kind} {k}" for kind, t in (("group", d.get("dependency-groups", {})), ("extra", project.get("optional-dependencies", {})))
+             for k, v in t.items() if re.fullmatch(r"[\w.-]+", k) and has(v)]
+    return min((f"uv run {f}" for f in flags), key=lambda f: ("test" not in f, "dev" not in f), default="")
 
 
 def _push_branches(text):
@@ -142,18 +178,20 @@ def survey(root, remote="origin"):
         if data is not None:
             pm = str(data.get("packageManager", ""))
             has_deps = any(data.get(k) for k in ("dependencies", "devDependencies"))
-    share = [d for d in DEPS if (d != "node_modules" or pkg.is_file()) and _ignored(root, d)]
+    share = [d for d in ("node_modules", *_venvs(root), "vendor") if (d != "node_modules" or pkg.is_file()) and _ignored(root, d)]
     for f in git(root, "ls-files", "--", "*/package.json", check=False).stdout.splitlines():
         nm = f[:-len("package.json")] + "node_modules"  # a workspace package's own links (pnpm, npm, yarn)
         if "node_modules/" not in f and nm not in share and _ignored(root, nm):
             share.append(nm)
     for sub in sorted(p.name for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")):
-        for v in (".venv", "venv"):  # a subproject's own virtualenv (backend/.venv)
+        for v in _venvs(root / sub):  # a subproject's own virtualenv (backend/.venv)
             if f"{sub}/{v}" not in share and _ignored(root, f"{sub}/{v}"):
                 share.append(f"{sub}/{v}")
     if (pkg.is_file() and has_deps and "node_modules" not in share and not (root / "node_modules").exists()
             and git(root, "check-ignore", "-q", "node_modules/", check=False).returncode == 0):
         share.insert(0, "node_modules")  # not installed yet: lanes link it once it exists
+    if (root / ".husky").is_dir() and not git(root, "ls-files", "--", ".husky/_", check=False).stdout.strip():
+        share.append(".husky/_")  # husky's untracked runner: without it a lane's commits fail (husky 8) or skip every hook (husky 9)
     if share:
         pick["share"] = share
         say.append(f"deps: lanes link {', '.join(share)} from this checkout")
@@ -180,11 +218,14 @@ def survey(root, remote="origin"):
         # bare `bun test` is Bun's own runner, so a script named test runs through `bun run`
         pick["command"] = ("bun test" if runner == "bun" and str(scripts["test"]).strip() == "bun test"
                            else f"{runner} run test" if runner == "bun" else f"{runner} test")
-        if pick["command"] in ("npm test", "pnpm test", "yarn test") and re.match(r"\s*(jest|vitest|mocha|node\s+--test)\b", str(scripts["test"])):
-            pick["command"] = "npm test -- {tests}" if runner == "npm" else f"{runner} test {{tests}}"
-            say.append(f"tests: `{pick['command']}` (the test script is a runner that takes files, so a card runs only its selection)")
-        else:
-            say.append(f"tests: `{pick['command']}` (edit [tests] command to run the graph's selection per file)")
+        once = _once(str(scripts["test"]))
+        files = runner != "bun" and re.match(r"\s*(jest|vitest|mocha|node\s+--test)\b", str(scripts["test"]))
+        if once or files:
+            pick["command"] += (" --" if runner == "npm" else "") + (f" {once}" if once else "") + (" {tests}" if files else "")
+        say.append(f"tests: `{pick['command']}` " + ("(the test script is a runner that takes files, so a card runs only its selection)" if files
+                                                     else "(edit [tests] command to run the graph's selection per file)"))
+        if once:
+            say.append(f"tests: by itself the test script waits for the next edit and never ends; {once} makes it run once")
     npm_test = "command" in pick
     # Read once: the file list, pyproject.toml, the Makefile's test target and whether the venv has pytest.
     names = git(root, "ls-files", "-co", "--exclude-standard", check=False).stdout.split("\n")
@@ -192,16 +233,22 @@ def survey(root, remote="origin"):
     pyproject = host.read(pp, errors="replace") if pp.is_file() else None
     mk = root / "Makefile"
     make_test = mk.is_file() and bool(re.search(r"^test\s*:", host.read(mk, errors="replace"), re.M))
-    venv = next((d for d in (".venv", "venv") if _ignored(root, d)), None)
+    venv = next((d for d in _venvs(root) if _ignored(root, d)), None)
     venv_pytest = bool(venv and ((root / venv / "bin" / "pytest").is_file() or (root / venv / "Scripts" / "pytest.exe").is_file()))
     py_tests = _py_tests(names)
     marker = (root / "pytest.ini").is_file() or (root / "conftest.py").is_file() or (
         pyproject is not None and "[tool.pytest.ini_options]" in pyproject)
+    uv = pyproject is not None and shutil.which("uv") and (
+        (root / "uv.lock").is_file() or re.search(r"^\[(dependency-groups|tool\.uv)\]", pyproject, re.M))
+    uv_run = _uv_run(pyproject) if uv else ""
+    pipfile = root / "Pipfile"
+    keeps = {"poetry": (root / "poetry.lock").is_file() or re.search(r"^\[tool\.poetry[\].]", pyproject or "", re.M), "pipenv": pipfile.is_file()}
+    keeper = next((k for k, here in keeps.items() if here and shutil.which(k)), "")
     manage = root / "manage.py"
     django = manage.is_file() and "django" in host.read(manage, errors="replace").lower()
     if django and not npm_test and not marker:
-        if venv:
-            pick["command"] = f"{_venv_python(root, venv)} manage.py test"
+        if venv or keeper or uv:
+            pick["command"] = f"{_venv_python(root, venv) if venv else (keeper or 'uv') + ' run python'} manage.py test"
             say.append(f"tests: Django project; `{pick['command']}` (no {{tests}}: Django rejects file-path labels, so it runs the whole suite)")
         else:
             say.append("note: Django project with no .venv; set [tests] command to `python manage.py test` (it takes no {tests})")
@@ -211,19 +258,17 @@ def survey(root, remote="origin"):
         posargs = "{posargs}" in host.read(root / "tox.ini", errors="replace")
         pick["command"] = f"{tox} -q -- {{tests}}" if posargs else f"{tox} -q"
         say.append(f"tests: tox.ini and tox found; `{pick['command']}`" + ("" if posargs else " (tox.ini passes no {posargs}: whole suite)"))
-    elif not npm_test and shutil.which("poetry") and not venv_pytest and (
-            (root / "poetry.lock").is_file() or re.search(r"^\[tool\.poetry[\].]", pyproject or "", re.M)):
-        pyt = marker or (pyproject is not None and re.search(r"\bpytest\b", pyproject))
-        pick["command"] = "poetry run pytest {tests}" if pyt else "poetry run python -m unittest {tests}"
-        say.append(f"tests: Poetry project, {'pytest' if pyt else 'no pytest, so unittest'}; `{pick['command']}` (the kit Python does not see the project packages)")
-    elif (venv or marker) and not npm_test:
+    elif not npm_test and not venv_pytest and keeper:
+        pyt = marker or re.search(r"\bpytest\b", (pyproject or "") + (host.read(pipfile, errors="replace") if pipfile.is_file() else ""))
+        pick["command"] = f"{keeper} run pytest {{tests}}" if pyt else f"{keeper} run python -m unittest {{tests}}"
+        say.append(f"tests: {keeper.capitalize()} project, {'pytest' if pyt else 'no pytest, so unittest'}; `{pick['command']}` (the kit Python does not see the project packages)")
+    elif (venv or marker or uv_run) and not npm_test:
         if venv_pytest:
             pick["command"] = f"{_venv_python(root, venv)} -m pytest {{tests}}"
             say.append(f"tests: `{pick['command']}` (the kit Python does not see the project packages)")
-        elif pyproject is not None and shutil.which("uv") and (
-                (root / "uv.lock").is_file() or re.search(r"^\[(dependency-groups|tool\.uv)\]", pyproject, re.M)):
-            pick["command"] = "uv run pytest {tests}"
-            say.append("tests: uv-managed project; `uv run pytest {tests}` (the kit Python does not see the project packages)")
+        elif uv:
+            pick["command"] = f"{uv_run or 'uv run'} pytest {{tests}}"
+            say.append(f"tests: uv-managed project; `{pick['command']}` (the kit Python does not see the project packages)")
         elif marker and shutil.which("pytest"):
             pick["command"] = "pytest {tests}"
             say.append("tests: pytest configured and on PATH; `pytest {tests}` (it reads the project's own pytest settings, such as pythonpath)")
@@ -316,8 +361,9 @@ def _subsuites(root, names, command):
         pj = root / d / "package.json"
         if pj.is_file():
             if "test" in _scripts(pj):
+                once = _once(str(_scripts(pj)["test"]))
                 out.append(f"tests: {d}/ has its own suite the [tests] command will not run; "
-                           f"`npm --prefix {d} test` ([tests] always can carry it)")
+                           f"`npm --prefix {d} test{once and ' -- ' + once}` ([tests] always can carry it)")
         if (command == "" or "unittest" in command or "pytest" in command) and any(
                 n.startswith(f"{d}/tests/") and n.endswith(".py") for n in names):
             if (command == "" or "unittest" in command) and {f"{d}/__init__.py", f"{d}/tests/__init__.py"} <= set(names):

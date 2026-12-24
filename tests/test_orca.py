@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import unittest
 from unittest import mock
 
 from ade import config, display, orca, records
@@ -140,7 +141,8 @@ class OrcaTest(FixtureCase):
         # Windows (faked): _open passes the root as cwd, not in a shell string (guards the fix).
         with mock.patch("sys.platform", "win32"), mock.patch("subprocess.Popen") as popen:
             display._open(ctx, '"C:/x/ade" cockpit --follow --mode cli')
-        self.assertEqual(popen.call_args[0][0], 'cmd /k "title ade cockpit && "C:/x/ade" cockpit --follow --mode cli"')
+        self.assertEqual(popen.call_args[0][0], 'cmd /k "title ade cockpit && "C:/x/ade" cockpit --follow --mode cli'
+                         f' & if errorlevel {display.GONE} if not errorlevel {display.GONE + 1} exit 0"')
         self.assertEqual(popen.call_args[1]["cwd"], ctx.root)
         self.assertEqual(popen.call_args[1]["creationflags"], getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
         # macOS (faked): an 'open' that exits non-zero (blocked by a sandbox) is no terminal, so strip prints the fallback line.
@@ -148,6 +150,28 @@ class OrcaTest(FixtureCase):
             popen.return_value.wait.return_value = 1
             display.strip(ctx, codex)
         self.assertIn("run in another one", out.call_args[0][0])
+
+    @unittest.skipIf(os.name == "nt", "runs the macOS launcher in sh")
+    def test_only_a_gone_project_folder_makes_the_launcher_close_its_window(self):
+        # Guards the contract between the two halves: --follow on a gone folder exits GONE, and the macOS launcher asks
+        # Terminal for a window on that status alone, passing any other status through. osascript is a stub that finds none.
+        self.install()
+        ctx = config.load(str(self.repo))
+        stubs = self.repo.parent / "stubs"
+        stubs.mkdir()
+        (stubs / "osascript").write_text(f'#!/bin/sh\ntouch "{stubs}/asked"\n')
+        (stubs / "osascript").chmod(0o755)
+        for status, asked in ((0, False), (2, False), (display.GONE, True)):
+            with mock.patch("sys.platform", "darwin"), mock.patch("subprocess.Popen"):
+                display._open(ctx, f"(exit {status})")
+            env = {**os.environ, "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}"}
+            done = subprocess.run(["sh", str(ctx.root / ".ade" / "cockpit.command")], env=env, stdin=subprocess.DEVNULL)
+            self.assertEqual((done.returncode, (stubs / "asked").exists()), (0 if asked else status, asked))
+        shutil.move(self.repo, stubs / "moved")
+        with mock.patch("builtins.print") as out:
+            self.assertEqual(cockpit.follow(ctx, 0), display.GONE)
+        self.assertEqual(out.call_args[0][0], "project folder gone; cockpit closes")
+        self.assertFalse(ctx.root.exists())
 
     def test_the_board_shows_a_held_card_with_its_release_command_and_follow_redraws_until_interrupted(self):
         # Guards the contract: a card added --hold reads "held" on the board, with the command that frees it, as in `card list`.

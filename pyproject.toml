@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "atlas-ade"
-version = "1.4.0"
+version = "1.4.1"
 description = "Atlas ADE, the meta-harness for your agentic workflows: one loop, a generated graph; works with Claude Code, Codex, OpenCode, Pi, Grok Build or Antigravity CLI, alone or side by side."
 readme = "README.md"
 license = "MIT"
@@ -14,7 +14,7 @@ requires-python = ">=3.11"
 dependencies = []
 keywords = ["agents", "agentic-workflows", "meta-harness", "claude-code", "codex", "opencode", "pi", "cli", "developer-tools"]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",

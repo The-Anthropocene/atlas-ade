@@ -16,7 +16,7 @@ def run(args, cwd):
     ctx = config.load(cwd)
     changes = install.removal(ctx)
     keep = [(rel, new) for rel, new in changes if new is not None]
-    gone = [rel for rel, new in changes if new is None]
+    gone = list(dict.fromkeys(install.own_name(ctx.root, rel) or rel for rel, new in changes if new is None))  # once each, where two engines share a folder by a link
     _write(ctx.root, keep, args.dry_run)
     for rel, new in keep:  # what stays: the person's own content in a file uninstall only trims
         print(f"{'would keep' if args.dry_run else 'kept'} {rel}: your own entries ({len(new.splitlines())} lines)")
@@ -26,7 +26,7 @@ def run(args, cwd):
             f = ctx.root / rel
             f.unlink()
             for d in f.parents:  # prune folders the removal emptied, never the root or a folder holding anything
-                if d == ctx.root or any(d.iterdir()):
+                if d == ctx.root or d.is_symlink() or any(d.iterdir()):
                     break
                 d.rmdir()
     lanes = [p for p in lane_path(ctx, "x").parent.glob("*") if (p / ".git").exists()]

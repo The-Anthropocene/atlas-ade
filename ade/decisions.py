@@ -19,7 +19,13 @@ FORMS = {"land": ["land", "rework: TEXT", "drop"], "retry": ["retry", "retry: NO
 def release(q):
     """The command that releases question q: its first valid form, or TEXT for a free-text question."""
     f = FORMS.get(q.get("rec"))
-    return f"ade decide --answer {q['id']} {f[0] if f else 'TEXT'}"
+    return f"ade decide --answer {q['id']} " + (f[0] if f else '"any text"')
+
+
+def choice(q):
+    """How to answer question q, built from FORMS: a choice line with the safe --show beside it, or for free text one runnable command."""
+    f = FORMS.get(q.get("rec"))
+    return f"answer {q['id']} with one of: {' | '.join(f)}; safe first: ade decide --show {q['id']}" if f else release(q)
 
 
 def form(d):
@@ -57,7 +63,8 @@ def first_sentence(text, limit=120):
 def by(d):
     """The stamp a ruling row carries: (by person), (by agent) or (by unknown); a row written before stamps reads unknown."""
     stood = f", stood by {d['stood_by']}" if d.get("stood_by") else ""
-    return f"(by {d.get('by') or 'unknown'}{stood})"
+    came = f", imported from {d['source']}" if d.get("source") else f", from {d['_from']}" if d.get("_from") else ""  # not written in this clone: warn only
+    return f"(by {d.get('by') or 'unknown'}{stood}{came})"
 
 
 REVIEW_DAYS, WARN_DAYS = 90, 7  # constants on purpose: a ruling is reviewed every 90 days, and waits on the person from 7 days before

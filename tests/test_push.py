@@ -19,6 +19,7 @@ from tests.helpers import FixtureCase
 class Push(FixtureCase):
     def setUp(self):
         super().setUp()
+        os.environ.pop("ADE_ROLE", None)  # set inside a lane, where no durable row reaches the branch; FixtureCase restores it
         self.install()
         self.bare = self.tmp / "origin.git"
         subprocess.run(["git", "init", "-q", "--bare", str(self.bare)], check=True)
@@ -112,6 +113,39 @@ class Push(FixtureCase):
             cards = {r["id"]: r["title"] for r in map(json.loads, filter(None, text.splitlines())) if r["type"] == "card"}
             self.assertEqual(cards, {"c1": "from B", "c2": "from A"})
         self.assertEqual(self.git("branch", "--list", "ade/*").split(), ["ade/c2"])
+
+    def test_a_hold_for_the_other_engine_reaches_a_remote_whose_records_moved(self):
+        # Guards the contract: the other seat sees the hold though it pushed records first, under one id for the hold,
+        # its branch and the result; trunk is not pushed.
+        from ade.stages import card, lane, lane_path, review
+        self.assertEqual(self.ade("push")[0], 0)
+        trunk = self.remote("refs/heads/main")
+        other = self.tmp / "other"
+        subprocess.run(["git", "clone", "-q", str(self.bare), str(other)], check=True)
+        self.ade("card", "add", "from B", "--path", "app/calc.py", "--done", "noted", cwd=other)
+        self.ade("card", "add", "from A", "--path", "app/calc.py", "--done", "noted")  # the same id here
+        self.assertEqual(self.ade("push", cwd=other)[0], 0)
+        self.git("commit", "-q", "--allow-empty", "-m", "not pushed")
+        ctx = config.load(str(self.repo))
+        ctx.cfg["review"].update(engine="opposite", fallback="hold")
+        c = card(ctx, "c1")
+        lane.run(ctx, c)
+        calc = lane_path(ctx, "c1") / "app/calc.py"
+        calc.write_text(calc.read_text() + "# lane edit\n")
+        git(lane_path(ctx, "c1"), "commit", "-qam", "lane edit")
+        with mock.patch.dict(os.environ):
+            os.environ.pop("ADE_PROVIDER", None)  # it forces every role, so no opposite engine would be looked for
+            res = review.run(ctx, c)
+        new = ctx.renumbered["c1"]
+        self.assertEqual(res.outcome, "wait")
+        self.assertIn(f"c1 is now {new}", res.note)
+        self.assertNotIn("not pushed", res.note)
+        rows = [json.loads(ln) for ln in git(self.bare, "show", "ade-records:records.jsonl").splitlines() if ln]
+        self.assertEqual([r["card"] for r in rows if r.get("kind") == "question"], [new])
+        self.assertEqual({r["title"] for r in rows if r["type"] == "card"}, {"from A", "from B"})
+        self.assertEqual(self.remote(f"refs/heads/ade/{new}"), self.git("rev-parse", f"ade/{new}").strip())
+        self.assertIsNone(self.remote("refs/heads/ade/c1"))
+        self.assertEqual(self.remote("refs/heads/main"), trunk)
 
     def test_a_landing_after_someone_elses_push_catches_up_by_merge_and_goes_up_unforced(self):
         # Guards: when the remote trunk moved, a landing merges it (both commits survive, nothing is forced) and

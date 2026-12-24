@@ -191,6 +191,22 @@ class ReadsProseTest(FixtureCase):
         self.assertIn("tests/test_cli.py", graph.tests_of(g, "bin/tool"))
         self.assertIn("tests/test_cli.py", graph.tests_of(g, "fix/data.txt"))
 
+    # Guards the same contract one step out: a test reaching a code file reaches the files under a folder that file
+    # reads, and a file it names, without making the reader a caller of the folder's files.
+    def test_a_readers_folder_and_file_carry_its_seeded_tests(self):
+        (self.repo / "pages").mkdir()
+        (self.repo / "pages" / "a.html").write_text("a\n")
+        (self.repo / "one.txt").write_text("1\n")
+        (self.repo / "make.py").write_text("# id: make\n# what: x\n# cmd: -\n# reads: pages, one.txt\n# writes: -\n")
+        (self.repo / "tests").mkdir(exist_ok=True)
+        (self.repo / "tests" / "test_make.py").write_text(
+            "# id: tests.test_make\n# what: x\n# cmd: -\n# reads: make.py\n# writes: -\n")
+        self.git("add", "-A")
+        g = graph.build(self.repo, config.load_at(self.repo).cfg)
+        self.assertIn("tests/test_make.py", graph.tests_of(g, "pages/a.html"))
+        self.assertIn("tests/test_make.py", graph.tests_of(g, "one.txt"))
+        self.assertNotIn("pages/a.html", g["callers"])
+
     # Guards c169: prose under a [graph] history glob makes no doc edge, so no brief tells an
     # agent to update it; the same prose outside the glob does.
     def test_history_docs_make_no_doc_edge(self):

@@ -46,6 +46,10 @@ def _lines(o):
                 out.append(c.get("text", ""))
             elif isinstance(c, dict) and c.get("type") in ("tool_use", "toolCall"):
                 out.append(f"[{c.get('name', 'tool')}] {_hint(c.get('input') or c.get('arguments'))}".rstrip())
+    if kind in ("error", "retry", "auto_retry_start") or o.get("subtype") == "api_retry":  # codex, opencode, Pi, claude: refused, or waiting to try again; unseen, it reads as a hang
+        err = o.get("error")
+        said = [o.get("error_status"), o.get("message"), o.get("errorMessage"), err.get("message") if isinstance(err, dict) else err]
+        out.append(" ".join([f"[retry {o['attempt']}]" if o.get("attempt") else "[error]", *(" ".join(str(v).split())[:200] for v in said if v)]))
     for node in (o.get("item"), o.get("part")):  # codex items, opencode parts
         if isinstance(node, dict):
             if node.get("type") in ("agent_message", "text") and isinstance(node.get("text"), str):

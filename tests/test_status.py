@@ -53,26 +53,3 @@ class StatusLanesTest(FixtureCase):
         self.assertRegex(lines[1], ROW)
         self.assertTrue(lines[1].endswith("dirty"))
 
-
-class GrepNotesLineTest(FixtureCase):
-    # Guards the contract: each file shown counts once per session; a read counts only against a note shown in the
-    # same session; bad rows are skipped; no counter file means no line.
-    def test_counts_are_per_session_and_tolerate_bad_rows(self):
-        import json
-
-        from ade import config
-        self.install()
-        self.assertNotIn("grep notes", self.ade("status")[1])
-        rows = [{"session": "a", "shown": ["x.py", "y.py"]}, {"session": "a", "shown": ["x.py"]}, "not json",
-                {"shown": ["z.py"]}, {"session": "a", "read": "x.py"}, {"session": "a", "read": "x.py"},
-                {"session": "b", "read": "y.py"},
-                # a lane (cwd): a Bash cat of the file and a named-test read by another session both count
-                {"session": "c", "cwd": "/l", "shown": ["m.py", "n.py", "o.py"], "tests": {"m.py": [], "n.py": ["tests/t.py"], "o.py": ["tests/u.py"]}},
-                {"session": "r", "cwd": "/l", "read": "m.py"}, {"session": "r", "cwd": "/l", "read": "tests/t.py"}]
-        state = config.load(self.repo).state
-        state.mkdir(parents=True, exist_ok=True)
-        (state / "grep-notes.jsonl").write_text(
-            "\n".join(r if isinstance(r, str) else json.dumps(r) for r in rows) + "\n")
-        code, out = self.ade("status")
-        self.assertEqual(code, 0, out)
-        self.assertIn("grep notes: 5 noted, 3 acted on (60%): 2 opened the file, 1 opened a named test", out)

@@ -19,19 +19,39 @@ def netline(net):
 
 
 def prior_work(ctx, c, journal):
-    """Information only: a card with no journal rows whose branch origin/ade/cN exists was begun elsewhere (journal rows are not durable)."""
+    """Information only: a card with no journal rows whose branch <[git] remote>/ade/cN exists was begun elsewhere (journal rows are not durable)."""
     if c["status"] != "open" or any(r["card"] == c["id"] for r in journal):
         return ""
-    r = git(ctx.root, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/ade/{c['id']}", check=False)
-    return f"previous work found on origin/ade/{c['id']}, inspect before rebuilding" if r.returncode == 0 else ""
+    if git(ctx.root, "rev-parse", "--verify", "--quiet", f"refs/heads/ade/{c['id']}", check=False).returncode == 0:
+        return ""  # a lane adopted from the remote already starts from that branch
+    up = ctx.cfg["git"]["remote"]
+    r = git(ctx.root, "rev-parse", "--verify", "--quiet", f"refs/remotes/{up}/ade/{c['id']}", check=False)
+    return f"previous work found on {up}/ade/{c['id']}, inspect before rebuilding" if r.returncode == 0 else ""
+
+
+def held_line(ctx, c):
+    """'held on dN: reason; release: cmd' while conduct.holding() holds the open card, else ''."""
+    from ade.verbs import conduct  # conduct imports the loop, which reads this module
+    q = conduct.holding(ctx, c) if c["status"] == "open" else None
+    return f"held on {q['id']}: {q['text']}; release: {decide.release(q)}" if q else ""
 
 
 def next_command(ctx, c, journal):
+    if held := held_line(ctx, c):
+        return held
     rows = [r for r in journal if r["card"] == c["id"]]
     if rows and rows[-1].get("outcome") in ("wait", "needs-judgement"):
         return rows[-1]["next"]
     note = prior_work(ctx, c, journal)
     return f"ade loop {c['id']}" + (f" ({note})" if note else "")
+
+
+def next_line(ctx, c, journal):
+    """'next: ...' for the handover: a lone command in backticks; prose, a choice or a note beside a command stays outside them."""
+    nxt = next_command(ctx, c, journal)
+    if nxt.startswith(f"ade loop {c['id']} ("):
+        return f"next: `ade loop {c['id']}` {nxt.split(' ', 3)[3]}"
+    return f"next: `{nxt}`" if nxt.startswith("ade ") else f"next: {nxt}"
 
 
 def flying_lines(ctx):
@@ -101,7 +121,7 @@ def text(ctx, name, lane=False):
         last = next((r for r in reversed(journal) if r["card"] == c["id"]), None)
         state = stages.row_line(last) if last else "not started"
         out += [f"- {c['id']} {c['title']} [{', '.join(c['paths'])}] done: {c['done']}",
-                f"  state: {state}; next: `{next_command(ctx, c, journal)}`"]
+                f"  state: {state}; {next_line(ctx, c, journal)}"]
     if name == "pilot":
         out += ["", "## Flying the board", *flying_lines(ctx)]
     if not lane:

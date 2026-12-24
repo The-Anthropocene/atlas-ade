@@ -362,7 +362,7 @@ The guard refuses classes, not commands. Blocking happens only for the named err
 
 ### 5.1 Permission modes
 
-Lanes may run in the harness's bypass mode, because a lane is its own worktree. The safety does not come from permission prompts. It comes from structure that holds in every mode: the edit and shell hooks run before every edit and every command, protected config cannot be edited by an agent, history is never rewritten, and nothing lands without review and the tests the graph selects. Where the operating system offers it, each lane also runs inside a read sandbox that denies the secret files.
+Lanes may run in the harness's bypass mode, because a lane is its own worktree. The safety does not come from permission prompts. It comes from structure that holds in every mode: the edit and shell hooks run before every edit and every command, protected config cannot be edited by an agent, history is never rewritten, and nothing lands without review and the tests the graph selects. Where the operating system offers it, each Claude lane also runs inside a sandbox that denies the secret files, unless the project switches the `sandbox` part off.
 
 `[permissions]` sets the mode for the user's own sessions and for lanes, and every allow and deny rule carries its reason in `ade.toml`, because a settings file cannot hold comments.
 
@@ -419,7 +419,7 @@ ADE is Python 3.11 or later, standard library only, with no dependencies. The pl
 | paths | `pathlib` everywhere; graph and records store forward-slash repo paths, so they are identical on every machine |
 | line endings | generated files are written with `\n`, and `ade init` adds the `.gitattributes` lines that keep them so |
 | long paths on Windows | lane folders are short: a hash and the card id |
-| shared dependency folders | a lane links them from the main checkout (a junction on Windows) instead of installing again |
+| shared dependency folders | a lane links them from the main checkout (a junction on Windows) instead of installing again; where a link can't work (PHP's `vendor`, a Next.js project's `node_modules`) it gets a real folder of hard links |
 | detaching | a new session on macOS and Linux, a new process group with no console on Windows |
 | where `ade` is | hooks hold the absolute path of PATH's `ade` when it is this kit, and otherwise of the one that ran `ade init` (rerun it after moving the install); they live in a local, untracked settings file, so the committed settings stay portable |
 

@@ -345,6 +345,8 @@ def _targets(cfg, cmd, args):
     if cmd in cfg["guards"]["writers"] or cmd in WRITERS:
         words = [a for a in args if not a.startswith("-")]
         targets += words[-1:] if cmd in COPIERS else words
+    if cmd == "dd":
+        targets += [a[3:] for a in args if a.startswith("of=")]
     if cmd == "sed" and any(a.startswith(("-i", "--in-place")) for a in args):
         targets += _files(cmd, [a for i, a in enumerate(args) if not (i and args[i - 1] in ("-e", "-f"))])
     return targets

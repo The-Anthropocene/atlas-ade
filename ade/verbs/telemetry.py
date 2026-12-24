@@ -182,6 +182,14 @@ def run(args, cwd):
     for prov, alias, served in sorted({(r["provider"], r["model"], r["served_model"]) for r in records.read(ctx, "usage", archive=True)
                                        if r.get("served_model") and r["served_model"] != r["model"]}):
         print(f"  {prov} {alias} was served as {served}")
+    odd = collections.Counter(
+        (r["role"], f"declined by {r.get('asked_model') or r['model']}" if "declined" in r else
+         f"switched {r.get('asked_model') or r['model']} -> {r['served_model']}")
+        for r in records.read(ctx, "usage", archive=True) if "declined" in r or "switched" in r)
+    if odd:
+        print("model switches and declines, by role:")
+        for (role, what), n in sorted(odd.items()):
+            print(f"  {role:<10} {n:>3}x {what}")
     print("all time, by card:")
     top = sorted(cards.items(), key=lambda kv: kv[1]["tokens_in"] + kv[1]["tokens_out"], reverse=True)
     print("\n".join(_row(n, t, card_share.get(n), ctx, got_card.get(n)) for n, t in top[:CARDS_SHOWN]) or "  no calls yet")

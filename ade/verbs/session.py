@@ -61,7 +61,7 @@ def _start(ctx, name, argv):
               if sys.platform == "win32" else {"start_new_session": True})
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in (str(KIT), os.environ.get("PYTHONPATH")) if p)}
     with open(log, "ab") as f:
-        proc = subprocess.Popen([sys.executable, "-m", "ade", *argv], cwd=ctx.root, stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen([sys.executable, "-P", "-m", "ade", *argv], cwd=ctx.root, stdin=subprocess.DEVNULL,
                                 stdout=f, stderr=subprocess.STDOUT, env=env, **detach)
     records.append(ctx, "session", {"name": name, "pid": proc.pid, "started": wait.started(proc.pid), "argv": argv,
                                     "log": log.relative_to(ctx.root).as_posix()})

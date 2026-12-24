@@ -7,6 +7,7 @@ import importlib
 import keyword
 import pkgutil
 import re
+import sys
 
 from ade import firstrun, host
 from ade.config import TEMPLATE
@@ -22,8 +23,9 @@ def package_name(folder):
     # The folder name, made into an identifier both languages accept; "app" when nothing is left.
     name = re.sub(r"\W+", "_", folder.lower()).strip("_")
     name = name if name and not name[0].isdigit() else "app"
-    # A keyword cannot be imported, and tests/test would collide with the starter's own test folder.
-    return name + "_app" if keyword.iskeyword(name) or name in ("tests", "test") else name
+    # A keyword cannot be imported, tests/test would collide with the starter's own test folder, and a standard-library
+    # name (or ade itself) would hide the real module from everything run in the project.
+    return name + "_app" if keyword.iskeyword(name) or name in ("ade", "tests", "test") or name in sys.stdlib_module_names else name
 
 
 def files(starter, folder):

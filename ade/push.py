@@ -75,8 +75,10 @@ def push(ctx, dry=False, trunk=True):
     if not want:  # a bare `git push <remote>` would push git's default branch, which pr mode exists to prevent
         return []
     rows = _send(ctx, name, want, dry)
-    if not dry and any(f == "!" and d == f"refs/heads/{records.BRANCH}" for d, f, _ in rows):
-        ctx.renumbered.update(_reconcile(ctx, name))
+    why = next((s for d, f, s in rows if f == "!" and d == f"refs/heads/{records.BRANCH}"), "")
+    if why and not dry:
+        if not why.startswith("[remote rejected]"):  # else the remote refused the whole push over another ref, and may hold no records yet
+            ctx.renumbered.update(_reconcile(ctx, name))
         again = {d: (d, f, s) for d, f, s in _send(ctx, name, [f"refs/heads/{records.BRANCH}"], dry)}
         rows = [again.get(d, (d, f, s)) for d, f, s in rows]
     bad = [(d, s) for d, f, s in rows if f == "!"]

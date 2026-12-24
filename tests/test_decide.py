@@ -1,5 +1,5 @@
 # id: tests.test_decide
-# what: the decision queue (questions with rec, default, deadline), and drift at pick
+# what: the decision queue (questions with rec, default, deadline)
 # cmd: python3 -m unittest tests/test_decide.py
 # reads: tests/fixture_repo
 # writes: temporary directories only
@@ -185,17 +185,6 @@ class DecideTest(FixtureCase):
         code, out = self.ade("decide", "--import", str(f))
         self.assertEqual(code, 2)
         self.assertEqual(len(records.merged(config.load(str(self.repo)), "decision")), 2)
-
-    def test_the_pick_shows_paths_that_moved_since_the_card_was_written(self):
-        self.install()
-        self.ade("card", "add", "note the calc contract", "--path", "app/calc.py", "--done", "comment added")
-        self.ade("card", "add", "readme", "--path", "README.md", "--done", "reworded")
-        calc = self.repo / "app/calc.py"
-        calc.write_text(calc.read_text() + "\n# moved on main after the card was written\n")
-        self.git("commit", "-qam", "change calc on main")
-        listing = self.ade("card", "list")[1].splitlines()
-        self.assertTrue(listing[0].endswith("(moved)") and not listing[1].endswith("(moved)"), listing)
-        self.assertIn("app/calc.py", self.ade("loop", "c1")[1].splitlines()[0])
 
     def parked_lane(self):
         self.install()

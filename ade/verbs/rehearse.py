@@ -281,11 +281,15 @@ SCENARIOS = {
                         ["card", "add", "note add", "--path", "calc.py", "--done", "noted", "--proof", "{python} -c \"import os,sys; sys.exit(not os.path.exists('proved.txt'))\""],
                         {"argv": ["loop", "c2"], "says": "proof"}, _write({"proved.txt": "ok\n"}), "commit",
                         {"argv": ["loop", "c2"], "says": "landed"},
-                        ["card", "add", "reword", "--path", "README.md", "--done", "reworded"], _meet,
-                        {"argv": ["loop", "c3"], "says": "merge conflict"}, _redo,
+                        ["card", "add", "reword", "--path", "README.md", "--done", "reworded"],
+                        ["card", "add", "closed note", "--path", "calc.py", "--done", "noted"],
+                        # The pick marks only open cards whose paths moved after they were written.
+                        {"argv": ["card", "list"], "lacks": ["(moved)"]}, _meet,
+                        {"argv": ["card", "list"], "says": ("[README.md]  (moved)", "closed note  [calc.py]"),
+                         "lacks": ["[calc.py]  (moved)"]},
+                        {"argv": ["loop", "c3"], "says": ("paths moved since c3 was written", "): README.md", "merge conflict")}, _redo,
                         {"argv": ["loop", "c3"], "says": "landed"},
                         # A closed card that would otherwise land must not be flown by conduct.
-                        ["card", "add", "closed note", "--path", "calc.py", "--done", "noted"],
                         ["card", "close", "c4", "--why", "no longer wanted"],
                         {"argv": ["card", "show", "c4"], "says": "no longer wanted"},
                         {"argv": ["conduct", "c4"], "lacks": ["c4 landed", "$ ade loop c4"]}], "allow": {3}},  # 3: a loop that stops for a person
@@ -297,7 +301,7 @@ SCENARIOS = {
     "lanes": {"steps": [["init"], "commit", ["card", "add", "note add", "--path", "calc.py", "--done", "noted"],
                         ["card", "add", "note readme", "--path", "README.md", "--done", "noted"],
                         {"argv": ["conduct", "--lanes", "2"], "says": "c1 landed, c2 landed"}]},
-    # A step may be a dict: its argv (or a callable giving argv from the repo), and a line its output must say.
+    # A step may be a dict: its argv (or a callable giving argv from the repo), and the text (one or several) its output must say.
     "foreign-repo": {"steps": [_foreign, ["init"], "commit",
                                ["card", "add", "touch one module", "--path", "pkg3/mod3.py", "--done", "touched"],
                                {"argv": ["loop", "c1"], "lacks": ["docs/testing.md", "rehearse --coverage", "site/docs/"]}]},
@@ -407,13 +411,14 @@ def scenario(name, spec, base, env):
             step(repo)
             continue
         d = step if isinstance(step, dict) else {"argv": step}
-        says, stdin, lacks = d.get("says"), d.get("stdin"), d.get("lacks", ())
+        says, stdin, lacks = d.get("says", ()), d.get("stdin"), d.get("lacks", ())
+        says = (says,) if isinstance(says, str) else says
         extra = d["env"](repo) if d.get("env") else {}
         step = d["argv"](repo) if callable(d["argv"]) else d["argv"]
         r = _ade(repo, {**env, **extra}, step, stdin(repo) if callable(stdin) else stdin)
         rc = 0 if r.returncode in spec.get("allow", ()) else r.returncode
         out = r.stdout + r.stderr
-        rc = rc or int(bool(says and says not in out) or any(t in out for t in lacks))  # a step may demand a line of output, and bar text
+        rc = rc or int(any(t not in out for t in says) or any(t in out for t in lacks))  # a step may demand lines of output, and bar text
         codes = sorted({w.strip("[]") for w in out.split() if w.startswith("[") and "." in w and w.endswith("]")})
         checkpoints.append({"step": "ade " + " ".join(step), "rc": rc, "wall_s": round(time.monotonic() - t, 2),
                             "refusals": codes, "tail": out.strip().splitlines()[-3:]})

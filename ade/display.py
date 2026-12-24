@@ -14,6 +14,44 @@ from ade import install, parts, wait
 from ade.lib import agent
 
 
+GONE = 76  # `ade cockpit --follow` exits with this when its project folder is gone; only the launchers _open writes act on it
+
+# macOS: the tail of cockpit.command. It notes the id of the one-tab Terminal window on its own tty, then a detached job
+# waits for the login shell to end (closing a busy window asks "terminate processes?") and closes that id, never "front".
+# Terminal scripting itself needs no Automation permission. A window holding other tabs, or a shell that stays, is left alone.
+MAC_CLOSE = f"""s=$?
+[ $s -eq {GONE} ] || exit $s
+cd /
+tty=$(tty)
+id=$(osascript - "$tty" 2>/dev/null <<'END'
+on run argv
+  set mine to item 1 of argv
+  tell application "Terminal"
+    repeat with w in windows
+      try
+        if (count of tabs of w) is 1 and tty of tab 1 of w is mine then return id of w
+      end try
+    end repeat
+  end tell
+  return ""
+end run
+END
+)
+[ -n "$id" ] || exit 0
+trap '' HUP
+(
+  n=0
+  while kill -0 $PPID; do
+    n=$((n+1)); [ $n -lt 50 ] || exit
+    sleep 0.2
+  done
+  sleep 1
+  osascript -e "tell application \\"Terminal\\" to if (count of tabs of window id $id) is 1 then close window id $id saving no"
+) </dev/null >/dev/null 2>&1 &
+exit 0
+"""
+
+
 class Unavailable(Exception):
     pass
 
@@ -63,12 +101,14 @@ def _open(ctx, command):
     env = {k: v for k, v in os.environ.items() if k not in names}
     if sys.platform == "darwin":
         script = ctx.root / ".ade" / "cockpit.command"
-        script.write_text(f"#!/bin/sh\nunset {' '.join(names)}\ncd {shlex.quote(str(ctx.root))} && {command}\n")
+        script.write_text(f"#!/bin/sh\nunset {' '.join(names)}\ncd {shlex.quote(str(ctx.root))} && {command}\n{MAC_CLOSE}")
         script.chmod(0o755)
         argv = ["open", "-a", "Terminal", str(script)]
     elif sys.platform == "win32":
         flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)  # the root goes in cwd, never into a shell string
-        subprocess.Popen(f'cmd /k "title ade cockpit && {command}"', cwd=ctx.root, creationflags=flags, env=env)
+        # exit 0, not a bare exit: Windows Terminal keeps the window of a process that ended non-zero
+        close = f"if errorlevel {GONE} if not errorlevel {GONE + 1} exit 0"
+        subprocess.Popen(f'cmd /k "title ade cockpit && {command} & {close}"', cwd=ctx.root, creationflags=flags, env=env)
         return "start"
     else:
         term = shutil.which("x-terminal-emulator")
